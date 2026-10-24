@@ -2703,6 +2703,20 @@ export class BackgroundManager {
         const isTaskFailure = task.status === "error" || task.status === "cancelled" || task.status === "interrupt"
         const shouldReply = allComplete || isTaskFailure
 
+        // Write-ahead: durably journal the wake BEFORE any await that can
+        // orphan this notification flow (session-active probe, per-parent
+        // notification queue — both lost the bg_2fb5b942-class wake in the
+        // 2026-10-24 plugin-reload storm). The queuePendingParentWake call
+        // below adopts the journaled entry, so no duplicate row is created.
+        if (task.parentSessionId) {
+          this.parentWakeNotifier.journalPendingParentWake(
+            task.parentSessionId,
+            notification,
+            parentPromptContext,
+            shouldReply,
+          )
+        }
+
         const shouldDeferNotification = await this.isSessionActive(task.parentSessionId)
 
         if (shouldDeferNotification) {

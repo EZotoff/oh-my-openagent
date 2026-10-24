@@ -25,6 +25,11 @@ export class ParentWakeNotifier {
   private readonly wakeJournal: WakeJournal
   private readonly watchdogTimer: ReturnType<typeof setInterval>
   private readonly onPendingWakeRequeued?: (sessionID: string) => void
+  // Write-ahead journal entries awaiting adoption by queuePendingParentWake.
+  // Keyed by parent session ID; deleted on adoption. An entry left here by an
+  // orphaned notification flow is still durable on disk and is recovered by
+  // startupSweep / the watchdog queued-state branch (replay-or-expire).
+  private readonly earlyJournalWakes = new Map<string, WakeEntry>()
 
   constructor(
     deps: ParentWakeNotifierDeps,
@@ -105,6 +110,35 @@ export class ParentWakeNotifier {
     this.sessionInspector.recordActivity(sessionID)
   }
 
+  // Write-ahead: durably journal the wake BEFORE any await that can orphan the
+  // notification flow (session-active probe, per-parent notification queue).
+  // No pendingQueue entry and no flush timer are created here — the caller's
+  // subsequent queuePendingParentWake adopts this entry (same wakeID, no
+  // double-journal). If the flow dies in between, the on-disk entry is
+  // recovered by startupSweep or expired by the watchdog queued-state branch.
+  journalPendingParentWake(
+    sessionID: string,
+    notification: string,
+    promptContext: ParentWakePromptContext,
+    shouldReply: boolean,
+  ): void {
+    const existing = this.earlyJournalWakes.get(sessionID)
+    if (existing && existing.state === "queued") {
+      const updated = this.wakeJournal.updateQueued(existing.wakeID, {
+        notificationText: notification,
+        promptContext,
+        shouldReply,
+      })
+      if (updated) {
+        this.earlyJournalWakes.set(sessionID, updated)
+        return
+      }
+      this.earlyJournalWakes.delete(sessionID)
+    }
+    const entry = this.wakeJournal.queue({ sessionID, notificationText: notification, promptContext, shouldReply })
+    this.earlyJournalWakes.set(sessionID, entry)
+  }
+
   queuePendingParentWake(
     sessionID: string,
     notification: string,
@@ -112,9 +146,10 @@ export class ParentWakeNotifier {
     shouldReply: boolean,
     delayMs?: number,
   ): void {
+    const earlyEntry = this.earlyJournalWakes.get(sessionID)
     const existingWake = this.pendingQueue.getWake(sessionID)
     if (existingWake) {
-      this.pendingQueue.queueWake(sessionID, notification, promptContext, shouldReply, existingWake.wakeID)
+      this.pendingQueue.queueWake(sessionID, notification, promptContext, shouldReply, existingWake.wakeID ?? earlyEntry?.wakeID)
       const merged = this.pendingQueue.getWake(sessionID)
       if (merged?.wakeID) {
         this.wakeJournal.updateQueued(merged.wakeID, {
@@ -123,10 +158,19 @@ export class ParentWakeNotifier {
           shouldReply: merged.shouldReply,
         })
       }
+    } else if (earlyEntry && earlyEntry.state === "queued") {
+      // Adopt the write-ahead entry: same wakeID, no second journal row.
+      this.pendingQueue.queueWake(sessionID, notification, promptContext, shouldReply, earlyEntry.wakeID)
+      this.wakeJournal.updateQueued(earlyEntry.wakeID, {
+        notificationText: notification,
+        promptContext,
+        shouldReply,
+      })
     } else {
       const entry = this.wakeJournal.queue({ sessionID, notificationText: notification, promptContext, shouldReply })
       this.pendingQueue.queueWake(sessionID, notification, promptContext, shouldReply, entry.wakeID)
     }
+    this.earlyJournalWakes.delete(sessionID)
     this.schedulePendingParentWakeFlush(sessionID, delayMs)
   }
 
@@ -241,6 +285,25 @@ export class ParentWakeNotifier {
         const claimAge = entry.claimedAt === null ? CLAIM_TTL_MS : now - entry.claimedAt
         if (claimAge < CLAIM_TTL_MS) continue
         await this.recoverStaleWake(entry, "watchdog found stale dispatching wake")
+        continue
+      }
+      if (entry.state === "queued") {
+        // Replay-or-expire for never-dispatched wakes: an orphaned queued
+        // entry (lost flush timer, dead notification promise, plugin reload)
+        // is either replayed here or terminated visibly — never frozen.
+        const firstQueuedAt = entry.history[0]?.at ?? now
+        if (now - firstQueuedAt >= WAKE_DEADLINE_MS) {
+          const expireReason = "queued wake exceeded deadline without dispatch"
+          if (this.wakeJournal.expireQueued(entry.wakeID, expireReason)) {
+            this.reportDeadLetter(entry.wakeID, expireReason)
+          }
+          continue
+        }
+        const lastQueuedAt = [...entry.history].reverse().find((step) => step.to === "queued")?.at ?? firstQueuedAt
+        if (now - lastQueuedAt < WAKE_WATCHDOG_INTERVAL_MS) continue
+        const outcome = this.wakeJournal.failOrRequeue(entry.wakeID, "watchdog found orphaned queued wake")
+        if (outcome === "dead-letter") this.reportDeadLetter(entry.wakeID, "watchdog retry budget exhausted")
+        if (outcome === "queued") this.enqueueJournalWake(entry)
         continue
       }
       if (entry.state !== "dispatched-awaiting-output") continue

@@ -239,6 +239,19 @@ export class WakeJournal {
     return "queued"
   }
 
+  // Terminal expiry for a wake that never reached dispatch. `failOrRequeue`
+  // cannot expire never-dispatched wakes (its deadline keys on
+  // `firstDispatchedAt`), so a queued entry whose flush machinery died — lost
+  // timer, orphaned notification promise, plugin-instance reload — would
+  // otherwise stay `queued` forever: a frozen row. This is the expire half of
+  // replay-or-expire for the queued state.
+  expireQueued(wakeID: string, reason: string): boolean {
+    const current = this.read(wakeID)
+    if (!current || current.state !== "queued") return false
+    this.transition({ ...current, lastError: reason }, "dead-letter", reason)
+    return true
+  }
+
   observeMessages(sessionID: string, messages: readonly ParentWakeSessionMessage[]): string[] {
     const consumed: string[] = []
     for (const entry of this.list()) {
