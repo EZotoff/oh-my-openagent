@@ -4,8 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import {
-  MAX_CONSECUTIVE_FROZEN_PLAN_CONTINUATIONS,
-  MAX_CONSECUTIVE_NO_OP_CONTINUATIONS,
+  MAX_FROZEN_DIRECTIVES_SINCE_STATE_CHANGE,
+  MAX_NO_OP_DIRECTIVES_SINCE_STATE_CHANGE,
   assessContinuationResponse,
   hashFileContents,
   noteContinuationDirectiveInjected,
@@ -111,108 +111,100 @@ describe("assessContinuationResponse", () => {
     }
   }
 
-  test("first directive (no prior injection) proceeds", async () => {
-    const f = makeFixture()
-    try {
-      const verdict = await assessContinuationResponse({
-        client: f.client,
-        sessionID: "s1",
-        sessionState: f.state,
-        planPath: f.planPath,
-        boulderStatePath: f.boulderStatePath,
-        planName: "p",
-      })
-      expect(verdict).toBe("proceed")
-    } finally {
-      rmSync(f.dir, { recursive: true, force: true })
-    }
-  })
+  function assess(f: ReturnType<typeof makeFixture>, client = f.client) {
+    return assessContinuationResponse({
+      client,
+      sessionID: "s1",
+      sessionState: f.state,
+      planPath: f.planPath,
+      boulderStatePath: f.boulderStatePath,
+      planName: "p",
+    })
+  }
 
-  test("two consecutive no-op rounds stall as needs-operator", async () => {
+  test("no prior directive proceeds; already-assessed directive is not double-counted", async () => {
     const f = makeFixture()
     try {
+      expect(await assess(f)).toBe("proceed")
       noteContinuationDirectiveInjected({
         sessionState: f.state,
         planPath: f.planPath,
         boulderStatePath: f.boulderStatePath,
       })
-      const assess = () =>
-        assessContinuationResponse({
-          client: f.client,
-          sessionID: "s1",
-          sessionState: f.state,
-          planPath: f.planPath,
-          boulderStatePath: f.boulderStatePath,
-          planName: "p",
-        })
-
-      expect(await assess()).toBe("proceed")
-      expect(f.state.consecutiveNoOpContinuations).toBe(1)
-      expect(await assess()).toBe("needs_operator")
-      expect(f.state.consecutiveNoOpContinuations).toBe(MAX_CONSECUTIVE_NO_OP_CONTINUATIONS)
+      expect(await assess(f)).toBe("proceed")
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(1)
+      // Second idle without a new directive must not count the same round again.
+      expect(await assess(f)).toBe("proceed")
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(1)
     } finally {
       rmSync(f.dir, { recursive: true, force: true })
     }
   })
 
-  test("plan state change resets both counters", async () => {
+  test("no-op directives accumulate to needs-operator only across distinct directives", async () => {
     const f = makeFixture()
     try {
-      noteContinuationDirectiveInjected({
-        sessionState: f.state,
-        planPath: f.planPath,
-        boulderStatePath: f.boulderStatePath,
-      })
-      const assess = () =>
-        assessContinuationResponse({
-          client: f.client,
-          sessionID: "s1",
+      let verdict: ContinuationGateVerdict = "proceed"
+      for (let i = 0; i < MAX_NO_OP_DIRECTIVES_SINCE_STATE_CHANGE; i++) {
+        noteContinuationDirectiveInjected({
           sessionState: f.state,
           planPath: f.planPath,
           boulderStatePath: f.boulderStatePath,
-          planName: "p",
         })
-
-      expect(await assess()).toBe("proceed")
-      writeFileSync(f.planPath, "## TODOs\n- [x] 1. Task\n")
-      expect(await assess()).toBe("proceed")
-      expect(f.state.consecutiveNoOpContinuations).toBe(0)
-      expect(f.state.consecutivePlanFrozenContinuations).toBe(0)
+        verdict = await assess(f)
+      }
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(MAX_NO_OP_DIRECTIVES_SINCE_STATE_CHANGE)
+      expect(verdict).toBe("needs_operator")
     } finally {
       rmSync(f.dir, { recursive: true, force: true })
     }
   })
 
-  test("tool activity resets no-op counter but frozen rounds still hit the hard cap", async () => {
+  test("tool rounds do not reset the no-op count; only state change resets", async () => {
     const f = makeFixture()
+    const toolTime = Date.now() + 60_000
     const clientWithTools = makeClient([
-      { role: "assistant", info: { time: { created: Date.now() + 5000 } }, parts: [{ type: "tool", tool: "edit", state: {} }] },
+      { role: "assistant", info: { time: { created: toolTime } }, parts: [{ type: "tool", tool: "edit", state: {} }] },
     ])
     try {
-      noteContinuationDirectiveInjected({
-        sessionState: f.state,
-        planPath: f.planPath,
-        boulderStatePath: f.boulderStatePath,
-      })
-      const assess = () =>
-        assessContinuationResponse({
-          client: clientWithTools,
-          sessionID: "s1",
-          sessionState: f.state,
-          planPath: f.planPath,
-          boulderStatePath: f.boulderStatePath,
-          planName: "p",
-        })
+      // Directive 1: no tools → no-op 1
+      noteContinuationDirectiveInjected({ sessionState: f.state, planPath: f.planPath, boulderStatePath: f.boulderStatePath })
+      await assess(f)
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(1)
 
+      // Directive 2: tools ran, state unchanged → no-op stays (not reset), frozen accrues
+      noteContinuationDirectiveInjected({ sessionState: f.state, planPath: f.planPath, boulderStatePath: f.boulderStatePath })
+      await assess(f, clientWithTools)
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(1)
+      expect(f.state.frozenContinuationsSinceStateChange).toBe(2)
+
+      // State change resets everything
+      writeFileSync(f.planPath, "## TODOs\n- [x] 1. Task\n")
+      noteContinuationDirectiveInjected({ sessionState: f.state, planPath: f.planPath, boulderStatePath: f.boulderStatePath })
+      writeFileSync(f.planPath, "## TODOs\n- [x] 1. Task\n- [ ] 2. Next\n")
+      expect(await assess(f, clientWithTools)).toBe("proceed")
+      expect(f.state.noOpContinuationsSinceStateChange).toBe(0)
+      expect(f.state.frozenContinuationsSinceStateChange).toBe(0)
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true })
+    }
+  })
+
+  test("frozen directives hit the hard cap even with tools every round", async () => {
+    const f = makeFixture()
+    const toolTime = Date.now() + 60_000
+    const clientWithTools = makeClient([
+      { role: "assistant", info: { time: { created: toolTime } }, parts: [{ type: "tool", tool: "bash", state: {} }] },
+    ])
+    try {
       let verdict: ContinuationGateVerdict = "proceed"
-      for (let i = 0; i < MAX_CONSECUTIVE_FROZEN_PLAN_CONTINUATIONS - 1; i++) {
-        verdict = await assess()
-        expect(verdict).toBe("proceed")
-        expect(f.state.consecutiveNoOpContinuations).toBe(0)
+      for (let i = 0; i < MAX_FROZEN_DIRECTIVES_SINCE_STATE_CHANGE; i++) {
+        noteContinuationDirectiveInjected({ sessionState: f.state, planPath: f.planPath, boulderStatePath: f.boulderStatePath })
+        verdict = await assess(f, clientWithTools)
       }
-      verdict = await assess()
+      expect(f.state.frozenContinuationsSinceStateChange).toBe(MAX_FROZEN_DIRECTIVES_SINCE_STATE_CHANGE)
       expect(verdict).toBe("needs_operator")
-      expect(f.state.consecutivePlanFrozenContinuations).toBe(MAX_CONSECUTIVE_FROZEN_PLAN_CONTINUATIONS)
+      expect(f.state.noOpContinuationsSinceStateChange ?? 0).toBe(0)
     } finally {
       rmSync(f.dir, { recursive: true, force: true })
     }

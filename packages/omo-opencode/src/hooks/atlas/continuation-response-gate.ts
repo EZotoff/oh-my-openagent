@@ -13,22 +13,27 @@ import type { SessionState } from "./types"
  * The boulder continuation hook used to gate only on `getPlanProgress`; it never
  * looked at the session it injects into, so a plan whose checkboxes the parser
  * could not count produced an unbounded directive loop (upstream #6233, local
- * incident ses_e6bd7cff6ffeQE2D16rwYSVN1q). This gate reads the session tail
- * and the plan/boulder state before every injection:
+ * incident ses_e6bd7cff6ffeQE2D16rwYSVN1q). This gate assesses — at idle time,
+ * once per injected directive — whether the target session actually responded
+ * to the previous directive with dispatchable work:
  *
- * - A **no-op round** is a continuation round after which the session shows no
- *   tangible tool activity (bash/edit/write) AND the plan+boulder state is
- *   unchanged. Two consecutive no-op rounds stall continuation as
- *   needs-operator (the agent's terminal replies must actually terminate the
- *   loop, not feed it).
- * - A **plan-frozen round** is a round after which the plan+boulder state is
- *   unchanged, regardless of tool activity. Three consecutive frozen rounds
- *   stall continuation too (hard cap: even successful-looking tool loops that
- *   never move plan state degrade to at most 3 wasted directives).
+ * - **State change** (plan + boulder.json content hash) resets everything: an
+ *   agent that edits the plan is making progress, however it spends its turns.
+ * - A **no-op directive** is one after which the session tail shows no tangible
+ *   tool activity (bash/edit/write). Tool rounds do not reset the no-op count —
+ *   only a state change does — so alternating tool/no-tool degenerate rounds
+ *   still accumulate. Ceiling: 4 no-op directives since the last state change.
+ * - A **frozen directive** is one after which plan/boulder state is unchanged,
+ *   regardless of tools. Ceiling: 6 frozen directives since the last state
+ *   change (hard bound on loops that keep firing tools without ever moving
+ *   plan state; generous enough for legitimate multi-round tasks).
+ *
+ * Reaching either ceiling stalls continuation as needs-operator (sticky until
+ * plan change, same as the existing stall guard) and surfaces a toast.
  */
 
-export const MAX_CONSECUTIVE_NO_OP_CONTINUATIONS = 2
-export const MAX_CONSECUTIVE_FROZEN_PLAN_CONTINUATIONS = 3
+export const MAX_NO_OP_DIRECTIVES_SINCE_STATE_CHANGE = 4
+export const MAX_FROZEN_DIRECTIVES_SINCE_STATE_CHANGE = 6
 
 export type ContinuationGateVerdict = "proceed" | "needs_operator"
 
@@ -84,8 +89,8 @@ export async function sessionHasTangibleToolActivitySince(
     }
     return false
   } catch (error) {
-    // A read failure must never gate an injection open or shut on its own:
-    // treat as activity so the counters reset rather than falsely stalling.
+    // A read failure must never stall a session on its own: treat as activity
+    // so the no-op counter does not accrue on infrastructure errors.
     log("[continuation-gate] Failed to read session messages for tool activity", {
       sessionID,
       error: error instanceof Error ? error.message : String(error),
@@ -94,6 +99,11 @@ export async function sessionHasTangibleToolActivitySince(
   }
 }
 
+/**
+ * Assess the response to the last injected continuation directive. Must be
+ * called at most once per directive (the `assessed` flag enforces this); a new
+ * successful injection re-arms the gate via `noteContinuationDirectiveInjected`.
+ */
 export async function assessContinuationResponse(input: {
   client: SessionMessagesClient
   sessionID: string
@@ -104,14 +114,15 @@ export async function assessContinuationResponse(input: {
 }): Promise<ContinuationGateVerdict> {
   const { sessionState } = input
   const last = sessionState.lastContinuationDirective
-  if (!last) {
+  if (!last || last.assessed) {
     return "proceed"
   }
+  last.assessed = true
 
   const stateHash = hashFileContents([input.planPath, input.boulderStatePath])
   if (last.stateHash !== stateHash) {
-    sessionState.consecutiveNoOpContinuations = 0
-    sessionState.consecutivePlanFrozenContinuations = 0
+    sessionState.noOpContinuationsSinceStateChange = 0
+    sessionState.frozenContinuationsSinceStateChange = 0
     return "proceed"
   }
 
@@ -121,31 +132,33 @@ export async function assessContinuationResponse(input: {
     last.injectedAt,
   )
 
-  sessionState.consecutivePlanFrozenContinuations =
-    (sessionState.consecutivePlanFrozenContinuations ?? 0) + 1
-  if (toolsSinceLastDirective) {
-    sessionState.consecutiveNoOpContinuations = 0
-  } else {
-    sessionState.consecutiveNoOpContinuations = (sessionState.consecutiveNoOpContinuations ?? 0) + 1
+  sessionState.frozenContinuationsSinceStateChange =
+    (sessionState.frozenContinuationsSinceStateChange ?? 0) + 1
+  if (!toolsSinceLastDirective) {
+    sessionState.noOpContinuationsSinceStateChange =
+      (sessionState.noOpContinuationsSinceStateChange ?? 0) + 1
   }
 
-  if ((sessionState.consecutiveNoOpContinuations ?? 0) >= MAX_CONSECUTIVE_NO_OP_CONTINUATIONS) {
-    log("[continuation-gate] Stalling continuation: consecutive no-op rounds", {
+  if (
+    (sessionState.noOpContinuationsSinceStateChange ?? 0)
+    >= MAX_NO_OP_DIRECTIVES_SINCE_STATE_CHANGE
+  ) {
+    log("[continuation-gate] Stalling continuation: no-op directives since last state change", {
       sessionID: input.sessionID,
       plan: input.planName,
-      consecutiveNoOpContinuations: sessionState.consecutiveNoOpContinuations,
+      noOpContinuations: sessionState.noOpContinuationsSinceStateChange,
     })
     return "needs_operator"
   }
 
   if (
-    (sessionState.consecutivePlanFrozenContinuations ?? 0)
-    >= MAX_CONSECUTIVE_FROZEN_PLAN_CONTINUATIONS
+    (sessionState.frozenContinuationsSinceStateChange ?? 0)
+    >= MAX_FROZEN_DIRECTIVES_SINCE_STATE_CHANGE
   ) {
-    log("[continuation-gate] Stalling continuation: plan state frozen across rounds", {
+    log("[continuation-gate] Stalling continuation: plan state frozen across directives", {
       sessionID: input.sessionID,
       plan: input.planName,
-      consecutivePlanFrozenContinuations: sessionState.consecutivePlanFrozenContinuations,
+      frozenContinuations: sessionState.frozenContinuationsSinceStateChange,
     })
     return "needs_operator"
   }
@@ -161,6 +174,7 @@ export function noteContinuationDirectiveInjected(input: {
   input.sessionState.lastContinuationDirective = {
     injectedAt: Date.now(),
     stateHash: hashFileContents([input.planPath, input.boulderStatePath]),
+    assessed: false,
   }
 }
 

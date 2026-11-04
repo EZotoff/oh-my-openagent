@@ -10,7 +10,6 @@ import {
 } from "../../features/boulder-state"
 import { log } from "../../shared/logger"
 import {
-  assessContinuationResponse,
   noteContinuationDirectiveInjected,
   showContinuationToast,
 } from "./continuation-response-gate"
@@ -79,30 +78,6 @@ export async function injectContinuation(input: {
     }
 
     const boulderStatePath = getBoulderFilePath(input.ctx.directory)
-    const gateVerdict = await assessContinuationResponse({
-      client: input.ctx.client,
-      sessionID: input.sessionID,
-      sessionState: input.sessionState,
-      planPath: currentPlanPath,
-      boulderStatePath,
-      planName: input.planName,
-    })
-    if (gateVerdict === "needs_operator") {
-      input.sessionState.stalledContinuationReason =
-        `Boulder continuation for plan "${input.planName}" needs operator input: recent continuation directives produced no dispatchable progress (no tangible tool activity and unchanged plan/boulder state). Repeated nudging stopped.`
-      input.sessionState.stalledContinuationPlanPath = currentPlanPath ?? undefined
-      await showContinuationToast(input.ctx.client, {
-        title: "Boulder continuation paused",
-        message: `Plan "${input.planName}" session keeps answering continuation directives with no-op replies. Nudging stopped — needs operator decision.`,
-        variant: "warning",
-        duration: 10000,
-      })
-      log(`[${HOOK_NAME}] Continuation gate: needs-operator, injection suppressed`, {
-        sessionID: input.sessionID,
-        plan: input.planName,
-      })
-      return
-    }
 
     const canContinueSession = await canContinueTrackedBoulderSession({
       client: input.ctx.client,
