@@ -13,6 +13,8 @@ import {
   FAILURE_BACKOFF_MS,
   MAX_CONSECUTIVE_PROMPT_FAILURES,
 } from "./idle-constants"
+import { assessContinuationResponse, showContinuationToast } from "./continuation-response-gate"
+import { getBoulderFilePath } from "../../features/boulder-state"
 import { canContinueTrackedBoulderSession } from "./idle-session-eligibility"
 import { resolveActiveBoulderSession } from "./resolve-active-boulder-session"
 import {
@@ -48,6 +50,11 @@ export async function handleAtlasSessionIdle(input: {
   const { boulderState, progress, appendedSession } = activeBoulderSession
   if (progress.isComplete) {
     await handleCompletedBoulderIdle({ ctx, options, sessionID, sessionState, boulderState })
+    return
+  }
+
+  if (progress.total === 0) {
+    log(`[${HOOK_NAME}] Skipped: plan has no countable tasks`, { sessionID, plan: boulderState.plan_name })
     return
   }
 
@@ -151,6 +158,31 @@ export async function handleAtlasSessionIdle(input: {
       sessionID,
       cooldownRemaining: CONTINUATION_COOLDOWN_MS - (now - sessionState.lastContinuationInjectedAt),
       pendingRetry: !!sessionState.pendingRetryTimer,
+    })
+    return
+  }
+
+  const gateVerdict = await assessContinuationResponse({
+    client: ctx.client,
+    sessionID,
+    sessionState,
+    planPath: activePlanPath,
+    boulderStatePath: getBoulderFilePath(ctx.directory),
+    planName: boulderState.plan_name,
+  })
+  if (gateVerdict === "needs_operator") {
+    sessionState.stalledContinuationReason =
+      `Boulder continuation for plan "${boulderState.plan_name}" needs operator input: recent continuation directives produced no dispatchable progress (no tangible tool activity and unchanged plan/boulder state). Repeated nudging stopped.`
+    sessionState.stalledContinuationPlanPath = activePlanPath
+    await showContinuationToast(ctx.client, {
+      title: "Boulder continuation paused",
+      message: `Plan "${boulderState.plan_name}" session keeps answering continuation directives with no-op replies. Nudging stopped — needs operator decision.`,
+      variant: "warning",
+      duration: 10000,
+    })
+    log(`[${HOOK_NAME}] Continuation gate: needs-operator, injection suppressed`, {
+      sessionID,
+      plan: boulderState.plan_name,
     })
     return
   }

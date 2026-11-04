@@ -1,5 +1,6 @@
 import type { PluginInput } from "@opencode-ai/plugin"
 import {
+  getBoulderFilePath,
   getPlanProgress,
   getTaskSessionState,
   normalizeSessionId,
@@ -8,6 +9,11 @@ import {
   resolveBoulderPlanPath,
 } from "../../features/boulder-state"
 import { log } from "../../shared/logger"
+import {
+  noteContinuationDirectiveInjected,
+  showContinuationToast,
+} from "./continuation-response-gate"
+
 import { injectBoulderContinuation } from "./boulder-continuation-injector"
 import { HOOK_NAME } from "./hook-name"
 import {
@@ -71,6 +77,8 @@ export async function injectContinuation(input: {
       return
     }
 
+    const boulderStatePath = getBoulderFilePath(input.ctx.directory)
+
     const canContinueSession = await canContinueTrackedBoulderSession({
       client: input.ctx.client,
       sessionID: input.sessionID,
@@ -107,6 +115,17 @@ export async function injectContinuation(input: {
         input.sessionState.pendingRetryTimer = undefined
       }
       input.sessionState.lastContinuationInjectedAt = Date.now()
+      noteContinuationDirectiveInjected({
+        sessionState: input.sessionState,
+        planPath: currentPlanPath,
+        boulderStatePath,
+      })
+      void showContinuationToast(input.ctx.client, {
+        title: "Boulder continuation injected",
+        message: `Plan "${input.planName}": ${remaining} of ${input.progress.total} tasks remaining → session ${input.sessionID.slice(-6)}`,
+        variant: "info",
+        duration: 6000,
+      })
       return
     }
 
@@ -187,7 +206,7 @@ export function scheduleRetry(input: {
       if (!currentBoulder.session_ids?.includes(normalizedSessionID)) return
 
       const currentProgress = getPlanProgress(resolveBoulderPlanPath(ctx.directory, currentBoulder))
-      if (currentProgress.isComplete) return
+      if (currentProgress.isComplete || currentProgress.total === 0) return
       if (options?.isContinuationStopped?.(sessionID)) return
       const canContinueSession = await canContinueTrackedBoulderSession({
         client: ctx.client,
