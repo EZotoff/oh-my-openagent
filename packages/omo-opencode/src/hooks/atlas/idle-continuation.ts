@@ -1,5 +1,6 @@
 import type { PluginInput } from "@opencode-ai/plugin"
 import {
+  getBoulderFilePath,
   getPlanProgress,
   getTaskSessionState,
   normalizeSessionId,
@@ -8,6 +9,12 @@ import {
   resolveBoulderPlanPath,
 } from "../../features/boulder-state"
 import { log } from "../../shared/logger"
+import {
+  assessContinuationResponse,
+  noteContinuationDirectiveInjected,
+  showContinuationToast,
+} from "./continuation-response-gate"
+
 import { injectBoulderContinuation } from "./boulder-continuation-injector"
 import { HOOK_NAME } from "./hook-name"
 import {
@@ -71,6 +78,32 @@ export async function injectContinuation(input: {
       return
     }
 
+    const boulderStatePath = getBoulderFilePath(input.ctx.directory)
+    const gateVerdict = await assessContinuationResponse({
+      client: input.ctx.client,
+      sessionID: input.sessionID,
+      sessionState: input.sessionState,
+      planPath: currentPlanPath,
+      boulderStatePath,
+      planName: input.planName,
+    })
+    if (gateVerdict === "needs_operator") {
+      input.sessionState.stalledContinuationReason =
+        `Boulder continuation for plan "${input.planName}" needs operator input: recent continuation directives produced no dispatchable progress (no tangible tool activity and unchanged plan/boulder state). Repeated nudging stopped.`
+      input.sessionState.stalledContinuationPlanPath = currentPlanPath ?? undefined
+      await showContinuationToast(input.ctx.client, {
+        title: "Boulder continuation paused",
+        message: `Plan "${input.planName}" session keeps answering continuation directives with no-op replies. Nudging stopped — needs operator decision.`,
+        variant: "warning",
+        duration: 10000,
+      })
+      log(`[${HOOK_NAME}] Continuation gate: needs-operator, injection suppressed`, {
+        sessionID: input.sessionID,
+        plan: input.planName,
+      })
+      return
+    }
+
     const canContinueSession = await canContinueTrackedBoulderSession({
       client: input.ctx.client,
       sessionID: input.sessionID,
@@ -107,6 +140,17 @@ export async function injectContinuation(input: {
         input.sessionState.pendingRetryTimer = undefined
       }
       input.sessionState.lastContinuationInjectedAt = Date.now()
+      noteContinuationDirectiveInjected({
+        sessionState: input.sessionState,
+        planPath: currentPlanPath,
+        boulderStatePath,
+      })
+      void showContinuationToast(input.ctx.client, {
+        title: "Boulder continuation injected",
+        message: `Plan "${input.planName}": ${remaining} of ${input.progress.total} tasks remaining → session ${input.sessionID.slice(-6)}`,
+        variant: "info",
+        duration: 6000,
+      })
       return
     }
 

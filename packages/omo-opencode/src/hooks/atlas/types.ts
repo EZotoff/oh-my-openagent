@@ -58,4 +58,10 @@ export interface SessionState {
   activeContinuationPlanPath?: string
   /** Top-level task keys whose completion gate already fired, used to suppress repeat 4-phase reminders. */
   verifiedTaskKeys?: Set<string>
+  /** Continuation response gate (content-aware loop breaker): last injected directive fingerprint. */
+  lastContinuationDirective?: { injectedAt: number; stateHash: string }
+  /** Consecutive continuation rounds with no tangible tool activity and unchanged plan/boulder state. */
+  consecutiveNoOpContinuations?: number
+  /** Consecutive continuation rounds with unchanged plan/boulder state, regardless of tool activity. */
+  consecutivePlanFrozenContinuations?: number
 }
