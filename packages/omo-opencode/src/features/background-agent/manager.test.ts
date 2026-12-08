@@ -8920,11 +8920,12 @@ describe("BackgroundManager in-place fallback routing (EZ-PATCH: subagent-fallba
       const releaseSpy = spyOn(concurrencyManager, "release")
 
       const retried = await (cast<{
-        tryFallbackRetry: (task: BackgroundTask, errorInfo: { name?: string; message?: string }, source: string) => Promise<boolean>
+        tryFallbackRetry: (task: BackgroundTask, errorInfo: { name?: string; message?: string }, source: string) => Promise<{ retried: boolean; deferred: boolean }>
       }>(manager)).tryFallbackRetry(task, { name: "QuotaExceededError", message: "Subscription quota exceeded. You can continue using free models." }, "session.error")
       await flushBackgroundNotifications()
 
-      expect(retried).toBe(true)
+      expect(retried.retried).toBe(true)
+      expect(retried.deferred).toBe(false)
       // in-place: slot retained until terminal routing, session registration intact
       expect(releaseSpy).not.toHaveBeenCalled()
       expect(task.concurrencyKey).toBe("provider-a/original-model")

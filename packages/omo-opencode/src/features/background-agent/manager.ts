@@ -1015,7 +1015,14 @@ export class BackgroundManager {
           message: extractErrorMessage(error),
           statusCode: extractErrorStatusCode(error),
         }
-        if (await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.launch")) {
+        const launchFallback = await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.launch")
+        if (launchFallback.retried) {
+          return
+        }
+        if (launchFallback.deferred) {
+          // F3-fix round-2 (CRITICAL 2): another retry owner re-activated the
+          // failed session during the backoff — this launch failure is stale,
+          // not a task failure. No cleanup, no detach, no parent notification.
           return
         }
         // EZ-PATCH: quota-only-fallback-bg — the retry backoff may have outlived
@@ -1480,7 +1487,13 @@ export class BackgroundManager {
         message: extractErrorMessage(error),
         statusCode: extractErrorStatusCode(error),
       }
-      if (await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.resume")) {
+      const resumeFallback = await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.resume")
+      if (resumeFallback.retried) {
+        return
+      }
+      if (resumeFallback.deferred) {
+        // F3-fix round-2 (CRITICAL 2): same as the launch path — deferral to
+        // an active session driver is not a task failure.
         return
       }
       // EZ-PATCH: quota-only-fallback-bg — same stale-ownership guard as the
@@ -2094,7 +2107,15 @@ export class BackgroundManager {
       return
     }
 
-    if (await this.tryFallbackRetry(task, errorInfo, "session.error")) {
+    const errorFallback = await this.tryFallbackRetry(task, errorInfo, "session.error")
+    if (errorFallback.retried) {
+      return
+    }
+    if (errorFallback.deferred) {
+      // F3-fix round-2 (CRITICAL 2): the failed session was re-activated by
+      // another retry owner during the backoff — the task is still running
+      // under that owner. No finalize, no bootstrap clearing, no parent
+      // failure notification.
       return
     }
     // EZ-PATCH: quota-only-fallback-bg — the same-model backoff above can
@@ -2109,6 +2130,10 @@ export class BackgroundManager {
       })
       return
     }
+    // F3-fix round-2 (CRITICAL 3): capture the attempt that owns this
+    // failure handling before the async verification below — the second
+    // guard compares against it.
+    const failureHandlingAttemptID = task.currentAttemptID
 
     const errorMsg = errorMessage ?? "Session error"
     const canRetry =
@@ -2144,6 +2169,20 @@ export class BackgroundManager {
       }
     }
 
+    // F3-fix round-2 (CRITICAL 3): verifySessionExists is an await AFTER the
+    // stale-ownership guard above — a cancellation (or a competing retry
+    // owner's re-dispatch) landing while it is pending must not be overwritten
+    // by the finalization below. Second guard, immediately before the
+    // finalization write and the parent failure notification queueing.
+    if (task.status !== "running" || task.currentAttemptID !== failureHandlingAttemptID) {
+      log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized during session verification, skipping stale failure cleanup", {
+        taskId: task.id,
+        status: task.status,
+        currentAttemptID: task.currentAttemptID,
+        failureHandlingAttemptID,
+      })
+      return
+    }
     if (task.currentAttemptID) {
       finalizeAttempt(task, task.currentAttemptID, "error", errorMsg)
     } else {
@@ -2200,10 +2239,15 @@ export class BackgroundManager {
     task: BackgroundTask,
     errorInfo: { name?: string; message?: string; statusCode?: number },
     source: string,
-  ): Promise<boolean> {
+  ): Promise<{ retried: boolean; deferred: boolean }> {
     const previousSessionID = task.sessionId
     let retrySummary: string | undefined
     let retryInPlace = false
+    // F3-fix round-2 (CRITICAL 2): the handler's ownership probe reports a
+    // deferral (session re-activated by another retry owner) as false +
+    // onDeferred — distinguishable from a real failure so call sites can skip
+    // failure finalization exactly like the stale skip.
+    let deferred = false
     const result = tryFallbackRetry({
       task,
       errorInfo,
@@ -2214,6 +2258,14 @@ export class BackgroundManager {
       idleDeferralTimers: this.idleDeferralTimers,
       queuesByKey: this.queuesByKey,
       processKey: (key: string) => this.processKey(key),
+      onDeferred: ({ sessionID }) => {
+        deferred = true
+        this.logger("[background-agent] EZ-PATCH: quota-only-fallback-bg — same-model retry deferred to an active session driver; leaving task, session, and subagent registrations untouched", {
+          taskId: task.id,
+          source,
+          sessionID,
+        })
+      },
       onRetrying: ({ task, source, inPlace }) => {
         retryInPlace = inPlace === true
         const currentAttempt = getCurrentAttempt(task)
@@ -2229,6 +2281,9 @@ export class BackgroundManager {
       },
     })
     const retried = await result
+    // Deferral while the task is still running is treated exactly like the
+    // stale skip at the call sites; the detach below only runs on an ACTUAL
+    // session hop (retried), never on a deferral.
     if (retried && retrySummary) {
       // EZ-PATCH: subagent-fallback-inplace — terminal-only parent wakes:
       // the fallback hop is logged instead of injected into the parent
@@ -2244,7 +2299,7 @@ export class BackgroundManager {
       clearDelegatedChildSessionBootstrap(previousSessionID)
       subagentSessions.delete(previousSessionID)
     }
-    return retried
+    return { retried, deferred }
   }
 
   markForNotification(task: BackgroundTask): void {
@@ -3080,7 +3135,8 @@ export class BackgroundManager {
               ? (sessionStatus as { message?: string }).message
               : undefined
             const errorInfo = { name: "SessionRetry", message: retryMessage }
-            if (await this.tryFallbackRetry(task, errorInfo, "polling:session.status")) {
+            const pollingFallback = await this.tryFallbackRetry(task, errorInfo, "polling:session.status")
+            if (pollingFallback.retried || pollingFallback.deferred) {
               continue
             }
           }
