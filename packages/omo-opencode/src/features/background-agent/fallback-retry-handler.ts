@@ -81,14 +81,48 @@ export async function tryFallbackRetry(args: {
     nextModel: string
     inPlace?: boolean
   }) => void
+  // F3-fix round-2 (CRITICAL 2): the same-model ownership probe found the
+  // failed session re-activated by another retry owner (native retry / another
+  // driver). Deferral has NO side effect: no dispatch, no finalize, and it is
+  // NOT reported as success — tryFallbackRetry still returns false, and this
+  // callback lets manager call sites skip failure finalization without
+  // treating it as a fresh-session retry (no detach, no bootstrap clearing).
+  onDeferred?: (details: {
+    task: BackgroundTask
+    source: string
+    sessionID: string
+  }) => void
   deps?: Partial<FallbackRetryHandlerDeps>
 }): Promise<boolean> {
-  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying } = args
+  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred } = args
   const deps = { ...defaultFallbackRetryHandlerDeps, ...args.deps }
   const fallbackChain = task.fallbackChain
   const isRetryable = deps.shouldRetryError(errorInfo)
   const isQuotaExhaustion = deps.isProviderExhaustionFallbackEligible(errorInfo)
   const isNonQuotaRetryable = !isQuotaExhaustion && isRetryable
+
+  // F3-fix round-2 (CRITICAL 1): every await in the same-model path (backoff,
+  // session probes, output checks) can straddle a cancellation or a competing
+  // retry owner. Track the attempt that owned the failure when the delay
+  // started; revalidate live task status + that ownership after each await,
+  // immediately before any mutation or dispatch. Outside the same-model path
+  // these checks are vacuous — the quota path stays byte-identical.
+  let sameModelRetryPath = false
+  let sameModelOwnerAttemptID: string | undefined
+  const sameModelOwnershipValid = (): boolean => {
+    if (!sameModelRetryPath) return true
+    return task.status === "running" && task.currentAttemptID === sameModelOwnerAttemptID
+  }
+  const reportStaleSameModelOwnership = (phase: string): false => {
+    deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task lost running state or attempt ownership during same-model retry, skipping re-dispatch", {
+      taskId: task.id,
+      phase,
+      status: task.status,
+      currentAttemptID: task.currentAttemptID,
+      ownerAttemptID: sameModelOwnerAttemptID,
+    })
+    return false
+  }
 
   // (1) Native-retry sources: OpenCode core is ALREADY retrying this session on
   // the same model (the retry status IS its signal). Acting here would abort it
@@ -112,6 +146,11 @@ export async function tryFallbackRetry(args: {
   // shared dispatch tail below with the CURRENT model — no chain advancement.
   let sameModelRetry = false
   if (isNonQuotaRetryable && task.model) {
+    // F3-fix round-2 (CRITICAL 1): capture the attempt that owns this
+    // failure; every later revalidation compares against it (or against the
+    // retry attempt this flow creates, once committed).
+    sameModelRetryPath = true
+    sameModelOwnerAttemptID = task.currentAttemptID
     const sameModelAttempt = task.sameModelRetryCount ?? 0
     const delayMs = Math.min(1000 * 2 ** sameModelAttempt, 120_000)
     task.sameModelRetryCount = sameModelAttempt + 1
@@ -146,13 +185,37 @@ export async function tryFallbackRetry(args: {
       })
       return false
     }
-    if (task.sessionId && (await deps.isSessionActive(client, task.sessionId))) {
-      deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — session re-activated by another retry owner during backoff, deferring to it", {
+    // F3-fix round-2 (CRITICAL 1): extend the stale-ownership guard above —
+    // the attempt that owned the failure at delay start must still be the
+    // current attempt; a competing retry owner re-dispatching during the
+    // backoff changes currentAttemptID.
+    if (task.currentAttemptID !== sameModelOwnerAttemptID) {
+      deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — attempt ownership changed during backoff, skipping same-model re-dispatch", {
         taskId: task.id,
-        source,
-        sessionID: task.sessionId,
+        currentAttemptID: task.currentAttemptID,
+        ownerAttemptID: sameModelOwnerAttemptID,
       })
-      return true
+      return false
+    }
+    if (task.sessionId) {
+      const sessionReactivated = await deps.isSessionActive(client, task.sessionId)
+      // The probe itself is an await: revalidate before acting on its result.
+      if (!sameModelOwnershipValid()) {
+        return reportStaleSameModelOwnership("post-probe")
+      }
+      if (sessionReactivated) {
+        deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — session re-activated by another retry owner during backoff, deferring to it", {
+          taskId: task.id,
+          source,
+          sessionID: task.sessionId,
+        })
+        // F3-fix round-2 (CRITICAL 2): deferral is bookkeeping-only — no
+        // dispatch, no finalize, no success. Call sites skip failure cleanup
+        // via onDeferred and leave the ACTIVE child's bootstrap/subagent
+        // registration untouched.
+        onDeferred?.({ task, source, sessionID: task.sessionId })
+        return false
+      }
     }
     sameModelRetry = true
   }
@@ -266,6 +329,11 @@ export async function tryFallbackRetry(args: {
   // fresh-session re-dispatch below survives as the hybrid branch for sessions
   // with visible output (partial work must not be re-sent blindly).
   if (previousSessionID && !(await deps.hasVisibleAssistantResponse(client, args.directory, previousSessionID))) {
+    // The visible-output check is an await: revalidate before any in-place
+    // mutation below (abort, attempt start, re-prompt).
+    if (!sameModelOwnershipValid()) {
+      return reportStaleSameModelOwnership("in-place-entry")
+    }
     deps.log("[background-agent] EZ-PATCH: subagent-fallback-inplace — re-prompting same session with next fallback model", {
       taskId: task.id,
       source,
@@ -280,8 +348,20 @@ export async function tryFallbackRetry(args: {
     // to the new (current) attempt via findAttemptBySession and instantly
     // fail it. Never fire-and-forget this abort.
     if (await deps.isSessionActive(client, previousSessionID)) {
+      // The session-liveness probe is an await: revalidate before the abort.
+      if (!sameModelOwnershipValid()) {
+        return reportStaleSameModelOwnership("in-place-pre-abort")
+      }
       await abortWithTimeout(client, previousSessionID).catch(() => {})
       await settleAfterSessionIdle()
+    }
+    // The abort/settle awaits above are the last before the retry attempt is
+    // created (task.attemptCount / ensureCurrentAttempt /
+    // startInPlaceRetryAttempt below): revalidate immediately before that
+    // mutation so the attempt is only started for a task that is still
+    // running and still owned by the delay-start attempt.
+    if (!sameModelOwnershipValid()) {
+      return reportStaleSameModelOwnership("in-place-pre-attempt-start")
     }
 
     const inPlaceIdleTimer = idleDeferralTimers.get(task.id)
@@ -298,6 +378,9 @@ export async function tryFallbackRetry(args: {
     if (!inPlaceAttempt) {
       return false
     }
+    // Ownership transfers to the retry attempt this flow just created —
+    // later revalidations compare against it.
+    sameModelOwnerAttemptID = task.currentAttemptID
 
     onRetrying?.({
       task,
@@ -346,6 +429,11 @@ export async function tryFallbackRetry(args: {
       },
     })
 
+    // The messages fetch above is an await: revalidate before dispatching
+    // the re-prompt into the session.
+    if (!sameModelOwnershipValid()) {
+      return reportStaleSameModelOwnership("in-place-pre-dispatch")
+    }
     let inPlaceResult = await dispatchInPlacePrompt("defer")
     if (inPlaceResult.status === "active") {
       inPlaceResult = await dispatchInPlacePrompt()
@@ -364,6 +452,11 @@ export async function tryFallbackRetry(args: {
           delayMs: delay,
         })
         await new Promise((resolve) => setTimeout(resolve, delay))
+        // The reserved-retry backoff above is an await: revalidate before
+        // re-attempting the dispatch.
+        if (!sameModelOwnershipValid()) {
+          return reportStaleSameModelOwnership("in-place-reserved-retry")
+        }
         inPlaceResult = await dispatchInPlacePrompt("defer")
         if (inPlaceResult.status !== "reserved") break
       }
@@ -383,6 +476,12 @@ export async function tryFallbackRetry(args: {
     return true
   }
 
+  // The visible-output await earlier (or the ownership probe) is the last
+  // await before the fresh-session tail's first mutation (concurrency
+  // release below): revalidate.
+  if (!sameModelOwnershipValid()) {
+    return reportStaleSameModelOwnership("queue-entry")
+  }
   if (task.concurrencyKey) {
     concurrencyManager.release(task.concurrencyKey)
     task.concurrencyKey = undefined
@@ -401,6 +500,9 @@ export async function tryFallbackRetry(args: {
   if (!nextAttempt) {
     return false
   }
+  // Ownership transfers to the retry attempt this flow just scheduled —
+  // later revalidations compare against it.
+  sameModelOwnerAttemptID = task.currentAttemptID
 
   task.queuedAt = new Date()
   task.retryNotification = {
@@ -458,6 +560,11 @@ export async function tryFallbackRetry(args: {
 
   if (previousSessionID) {
     await abortWithTimeout(client, previousSessionID).catch(() => {})
+  }
+  // The abort above is an await: revalidate immediately before the queue
+  // push / processKey dispatch.
+  if (!sameModelOwnershipValid()) {
+    return reportStaleSameModelOwnership("queue-pre-push")
   }
 
   queue.push({ task, input: retryInput, attemptID: nextAttempt.attemptId, rawConcurrencyKey: rawKey })

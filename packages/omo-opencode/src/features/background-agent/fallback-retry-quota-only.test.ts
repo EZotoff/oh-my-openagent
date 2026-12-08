@@ -340,16 +340,24 @@ describe("tryFallbackRetry quota-only fallback gate (EZ-PATCH: quota-only-fallba
   })
 
   describe("(h) F3 session re-activated by another retry owner during backoff", () => {
-    test("isSessionActive true post-delay → defers (true), no dispatch, no abort, no re-prompt", async () => {
+    test("isSessionActive true post-delay → defers (false + onDeferred, no side effect): no dispatch, no abort, no re-prompt", async () => {
       const clock = installRuntimeFallbackTestClock(0)
       const args = createRetryArgs({ sessionId: "session-1" }, "session.error")
       ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(async () => true)
+      const onDeferred = mock()
 
-      const retryPromise = tryFallbackRetry(args)
+      const retryPromise = tryFallbackRetry({ ...args, onDeferred })
       await clock.advanceBy(1000)
       const result = await retryPromise
 
-      expect(result).toBe(true)
+      // deferral is NOT success: returns false and reports the deferral via
+      // onDeferred so manager call sites can skip failure finalization.
+      expect(result).toBe(false)
+      expect(onDeferred).toHaveBeenCalledTimes(1)
+      const deferredDetails = onDeferred.mock.calls[0]?.[0] as { task: BackgroundTask; source: string; sessionID: string }
+      expect(deferredDetails.task).toBe(args.task)
+      expect(deferredDetails.source).toBe("session.error")
+      expect(deferredDetails.sessionID).toBe("session-1")
       // deferred to the in-flight retry owner: nothing dispatched or aborted
       expect(args.processKey).not.toHaveBeenCalled()
       expect(args.queuesByKey.size).toBe(0)
@@ -357,6 +365,143 @@ describe("tryFallbackRetry quota-only fallback gate (EZ-PATCH: quota-only-fallba
       expect(args.abortMock).not.toHaveBeenCalled()
       expect(args.task.attemptCount).toBe(0)
       expect(args.task.sameModelRetryCount).toBe(1)
+    })
+  })
+
+  describe("(i) F3-fix round-2: probe-race revalidation and deferral bookkeeping", () => {
+    test("task cancelled while the isSessionActive probe is pending → resolves false, no dispatch, no abort", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs({ sessionId: "session-1" }, "session.error")
+      let resolveProbe: (active: boolean) => void = () => {}
+      const pendingProbe = new Promise<boolean>((resolve) => { resolveProbe = resolve })
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(() => pendingProbe)
+
+      const retryPromise = tryFallbackRetry(args)
+      // backoff elapsed, probe pending
+      await clock.advanceBy(1000)
+      // task cancelled while the probe is in flight
+      args.task.status = "cancelled"
+      args.task.completedAt = new Date()
+      resolveProbe(false)
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.queuesByKey.size).toBe(0)
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+      expect(args.abortMock).not.toHaveBeenCalled()
+      expect(args.task.sameModelRetryCount).toBe(1)
+    })
+
+    test("task cancelled while the isSessionActive probe is pending AND the probe reports active → still no dispatch, no abort (no revival)", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs({ sessionId: "session-1" }, "session.error")
+      let resolveProbe: (active: boolean) => void = () => {}
+      const pendingProbe = new Promise<boolean>((resolve) => { resolveProbe = resolve })
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(() => pendingProbe)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      args.task.status = "cancelled"
+      args.task.completedAt = new Date()
+      resolveProbe(true)
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(args.abortMock).not.toHaveBeenCalled()
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+    })
+
+    test("attempt ownership lost during the isSessionActive probe (concurrent retry owner re-dispatched) → resolves false, no dispatch", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs(
+        {
+          sessionId: "session-1",
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: "session-1",
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+            {
+              attemptId: "attempt-2",
+              attemptNumber: 2,
+              sessionId: "session-1",
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+      )
+      let resolveProbe: (active: boolean) => void = () => {}
+      const pendingProbe = new Promise<boolean>((resolve) => { resolveProbe = resolve })
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(() => pendingProbe)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      // a concurrent failure handler scheduled a new attempt while our probe was pending
+      args.task.currentAttemptID = "attempt-2"
+      resolveProbe(false)
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.queuesByKey.size).toBe(0)
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+      expect(args.abortMock).not.toHaveBeenCalled()
+      expect(args.task.currentAttemptID).toBe("attempt-2")
+    })
+
+    test("task cancelled while hasVisibleAssistantResponse is pending (in-place path) → no re-prompt, no new attempt, resolves false", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs(
+        {
+          sessionId: "shared-session",
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: "shared-session",
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+      )
+      let resolveVisible: (visible: boolean) => void = () => {}
+      const pendingVisible = new Promise<boolean>((resolve) => { resolveVisible = resolve })
+      ;(args.deps as { hasVisibleAssistantResponse: ReturnType<typeof mock> }).hasVisibleAssistantResponse = mock(() => pendingVisible)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      // ownership probe passed (session not re-activated), then the task was
+      // cancelled while the visible-output check was pending — the retry tail
+      // at startInPlaceRetryAttempt must NOT start an attempt
+      args.task.status = "cancelled"
+      args.task.completedAt = new Date()
+      resolveVisible(false)
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+      expect(args.abortMock).not.toHaveBeenCalled()
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.queuesByKey.size).toBe(0)
+      expect(args.task.currentAttemptID).toBe("attempt-1")
+      expect(args.task.attempts).toHaveLength(1)
     })
   })
 })
