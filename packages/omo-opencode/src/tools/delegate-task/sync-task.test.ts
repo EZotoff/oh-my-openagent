@@ -609,7 +609,7 @@ describe("executeSyncTask - cleanup on error paths", () => {
     expect(deleteCalls[0]).toBe("ses_test_12345678")
   })
 
-  test("retries sync session on retryable runtime session error using next fallback model", async () => {
+  test("retries sync session on quota-exhaustion runtime session error using next fallback model", async () => {
     const mockClient = {
       session: {
         create: async () => ({ data: { id: "ignored" } }),
@@ -634,10 +634,12 @@ describe("executeSyncTask - cleanup on error paths", () => {
       pollSyncSession: async (_ctx: unknown, _client: unknown, input: { sessionID: string }) => {
         polledSessions.push(input.sessionID)
         return input.sessionID === "ses_first"
-          ? "Forbidden: Selected provider is forbidden"
+          ? "Subscription quota exceeded. You can continue using free models."
           : null
       },
       fetchSyncResult: async (_client: unknown, sessionID: string) => ({ ok: true as const, textContent: `Result from ${sessionID}` }),
+      isProviderExhaustionFallbackEligible: (error: { message?: string }) =>
+        error.message === "Subscription quota exceeded. You can continue using free models.",
     }
 
     const metadataCalls: CapturedMetadata[] = []
@@ -924,10 +926,12 @@ describe("executeSyncTask - cleanup on error paths", () => {
       sendSyncPrompt: async () => null,
       pollSyncSession: async (_ctx: unknown, _client: unknown, input: { sessionID: string }) => {
         return input.sessionID === "ses_first"
-          ? "Forbidden: Selected provider is forbidden"
+          ? "Subscription quota exceeded. You can continue using free models."
           : null
       },
       fetchSyncResult: async (_client: unknown, sessionID: string) => ({ ok: true as const, textContent: `Result from ${sessionID}` }),
+      isProviderExhaustionFallbackEligible: (error: { message?: string }) =>
+        error.message === "Subscription quota exceeded. You can continue using free models.",
     }
 
     const metadataCalls: CapturedMetadata[] = []
@@ -998,10 +1002,12 @@ describe("executeSyncTask - cleanup on error paths", () => {
       sendSyncPrompt: async () => null,
       pollSyncSession: async (_ctx: unknown, _client: unknown, input: { sessionID: string }) => {
         return input.sessionID === "ses_first"
-          ? "Forbidden: Selected provider is forbidden"
+          ? "Subscription quota exceeded. You can continue using free models."
           : "Final retry failed"
       },
       fetchSyncResult: async () => ({ ok: true as const, textContent: "unused" }),
+      isProviderExhaustionFallbackEligible: (error: { message?: string }) =>
+        error.message === "Subscription quota exceeded. You can continue using free models.",
     }
 
     const metadataCalls: CapturedMetadata[] = []

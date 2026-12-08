@@ -65,6 +65,8 @@ export interface BackgroundTask {
   fallbackChain?: FallbackEntry[]
   /** Number of fallback retry attempts made */
   attemptCount?: number
+  /** Same-model retry backoff counter; never advances attemptCount */
+  sameModelRetryCount?: number
   /** Active concurrency slot key */
   concurrencyKey?: string
   /** Persistent key for re-acquiring concurrency on resume */

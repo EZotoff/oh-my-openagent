@@ -927,7 +927,7 @@ describe("BackgroundManager retry observability", () => {
       tryFallbackRetry: (task: BackgroundTask, errorInfo: { name?: string; message?: string }, source: string) => Promise<boolean>
     }>(manager)).tryFallbackRetry(task, {
       name: "APIError",
-      message: "Forbidden: Selected provider is forbidden",
+      message: "Subscription quota exceeded. You can continue using free models.",
     }, "promptAsync.launch")
     await flushBackgroundNotifications()
 
@@ -6922,7 +6922,7 @@ describe("BackgroundManager.handleEvent - session.error", () => {
           name: "UnknownError",
           data: {
             message:
-              "Bad Gateway: {\"error\":{\"message\":\"unknown provider for model claude-opus-4.7-thinking\"}}",
+              "Subscription quota exceeded. You can continue using free models.",
           },
         },
       },
@@ -6944,7 +6944,7 @@ describe("BackgroundManager.handleEvent - session.error", () => {
     manager.shutdown()
   })
 
-  test("retry path triggers on session.status retry events", async () => {
+  test("non-quota retry signal on session.status leaves the task untouched (native same-model retry preserved)", async () => {
     //#given
     const manager = createBackgroundManager()
     stubProcessKey(manager)
@@ -6970,19 +6970,21 @@ describe("BackgroundManager.handleEvent - session.error", () => {
 
     await flushBackgroundNotifications()
 
-    //#then
-    expect(task.status).toBe("pending")
-    expect(task.attemptCount).toBe(1)
+    //#then — EZ-PATCH quota-only-fallback-bg: the retry status IS OpenCode's
+    // native same-model retry signal for a non-quota error; acting on it
+    // would abort the live session, so nothing is dispatched or mutated
+    expect(task.status).toBe("running")
+    expect(task.attemptCount).toBe(0)
     expect(task.model).toEqual({
       providerID: "anthropic",
-      modelID: "claude-opus-4-7",
-      variant: "max",
+      modelID: "claude-opus-4.7-thinking",
     })
+    expect(task.sameModelRetryCount).toBeUndefined()
 
     manager.shutdown()
   })
 
-  test("retry path triggers on message.updated assistant error events", async () => {
+  test("non-quota assistant error on message.updated leaves the task untouched (native retry not double-driven)", async () => {
     //#given
     const manager = createBackgroundManager()
     stubProcessKey(manager)
@@ -7017,14 +7019,16 @@ describe("BackgroundManager.handleEvent - session.error", () => {
 
     await flushBackgroundNotifications()
 
-    //#then
-    expect(task.status).toBe("pending")
-    expect(task.attemptCount).toBe(1)
+    //#then — EZ-PATCH quota-only-fallback-bg: message.updated error info
+    // co-fires with the session.status native-retry signal; a non-quota
+    // error must not abort the live session or advance the chain
+    expect(task.status).toBe("running")
+    expect(task.attemptCount).toBe(0)
     expect(task.model).toEqual({
       providerID: "anthropic",
-      modelID: "claude-opus-4-7",
-      variant: "max",
+      modelID: "claude-opus-4.7-thinking",
     })
+    expect(task.sameModelRetryCount).toBeUndefined()
 
     manager.shutdown()
   })
@@ -8917,7 +8921,7 @@ describe("BackgroundManager in-place fallback routing (EZ-PATCH: subagent-fallba
 
       const retried = await (cast<{
         tryFallbackRetry: (task: BackgroundTask, errorInfo: { name?: string; message?: string }, source: string) => Promise<boolean>
-      }>(manager)).tryFallbackRetry(task, { name: "OverloadedError", message: "provider overloaded" }, "session.error")
+      }>(manager)).tryFallbackRetry(task, { name: "QuotaExceededError", message: "Subscription quota exceeded. You can continue using free models." }, "session.error")
       await flushBackgroundNotifications()
 
       expect(retried).toBe(true)

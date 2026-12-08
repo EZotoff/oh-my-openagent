@@ -118,7 +118,7 @@ function createDefaultArgs(taskOverrides: Partial<BackgroundTask> = {}) {
 
   return {
     task,
-    errorInfo: { name: "OverloadedError", message: "model overloaded" },
+    errorInfo: { name: "QuotaExceededError", message: "Subscription quota exceeded. You can continue using free models." },
     source: "polling",
     concurrencyManager,
     client,
@@ -351,7 +351,7 @@ describe("tryFallbackRetry", () => {
         attemptId: "attempt-1",
         sessionId: "session-attempt-1",
         status: "error",
-        error: "model overloaded",
+        error: "Subscription quota exceeded. You can continue using free models.",
       })
       expect(args.task.attempts?.[0]?.completedAt).toBeInstanceOf(Date)
 
@@ -381,9 +381,13 @@ describe("tryFallbackRetry", () => {
   })
 
   describe("#given non-retryable error", () => {
-    test("returns false when shouldRetryError returns false", async () => {
+    test("returns false when shouldRetryError returns false for a non-quota error", async () => {
       shouldRetryErrorMock.mockImplementation(() => false)
       const args = createDefaultArgs()
+      // non-quota error: quota exhaustion advances the chain regardless of
+      // shouldRetryError (September provider-exhaustion opt-in), so the
+      // non-retryable contract is only meaningful for non-quota errors
+      args.errorInfo = { name: "OverloadedError", message: "model overloaded" }
 
       const result = await tryFallbackRetry(args)
 
@@ -594,7 +598,7 @@ describe("tryFallbackRetry in-place fallback (EZ-PATCH: subagent-fallback-inplac
     await tryFallbackRetry(args)
 
     expect(args.task.attempts).toHaveLength(2)
-    expect(args.task.attempts?.[0]).toMatchObject({ attemptId: "attempt-1", status: "error", error: "model overloaded" })
+    expect(args.task.attempts?.[0]).toMatchObject({ attemptId: "attempt-1", status: "error", error: "Subscription quota exceeded. You can continue using free models." })
     const nextAttempt = args.task.attempts?.[1]
     expect(nextAttempt).toMatchObject({
       sessionId: "shared-session",

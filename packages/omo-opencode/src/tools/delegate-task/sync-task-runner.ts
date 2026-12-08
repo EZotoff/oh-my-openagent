@@ -2,7 +2,6 @@ import type { TaskToastManager } from "../../features/task-toast-manager/manager
 import type { ModelFallbackInfo } from "../../features/task-toast-manager/types"
 import type { ModelFallbackState } from "../../hooks/model-fallback/hook"
 import type { FallbackEntry } from "../../shared/model-requirements"
-import { shouldRetryError } from "../../shared/model-error-classifier"
 import { getDeliverableTag } from "./constants"
 import type { ExecutorContext, ParentContext } from "./executor-types"
 import { buildRecoveredSyncTaskCompletion, buildSyncTaskCompletion } from "./sync-completion-message"
@@ -61,7 +60,7 @@ function addRetryTaskToast(input: {
 
 function shouldRetryPollErrorWithFallback(pollError: string, deps: SyncTaskDeps): boolean {
   const errorInfo = { message: pollError }
-  return shouldRetryError(errorInfo) || (deps.isProviderExhaustionFallbackEligible?.(errorInfo) ?? false)
+  return deps.isProviderExhaustionFallbackEligible?.(errorInfo) ?? false
 }
 
 export async function runSyncTaskLoop(input: SyncTaskRunnerInput): Promise<string> {

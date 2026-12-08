@@ -86,14 +86,68 @@ export async function tryFallbackRetry(args: {
   const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying } = args
   const deps = { ...defaultFallbackRetryHandlerDeps, ...args.deps }
   const fallbackChain = task.fallbackChain
-  const canUseProviderExhaustionFallback = deps.isProviderExhaustionFallbackEligible(errorInfo)
+  const isRetryable = deps.shouldRetryError(errorInfo)
+  const isQuotaExhaustion = deps.isProviderExhaustionFallbackEligible(errorInfo)
+  const isNonQuotaRetryable = !isQuotaExhaustion && isRetryable
+
+  // (1) Native-retry sources: OpenCode core is ALREADY retrying this session on
+  // the same model (the retry status IS its signal). Acting here would abort it
+  // (the in-place branch below aborts the active session).
+  const NATIVE_RETRY_SOURCES = new Set(["session.status", "polling:session.status", "message.updated"])
+  // `message.updated` is included because its error info co-fires with the
+  // session.status native-retry signal for the same provider failure; the
+  // in-place path would abort the live session and kill the native retry.
+  // Terminal non-quota failures surface via session.error.
+  if (isNonQuotaRetryable && NATIVE_RETRY_SOURCES.has(source)) {
+    deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — non-quota retryable from native-retry source, leaving native same-model retry in place", {
+      taskId: task.id,
+      source,
+      errorMessage: errorInfo.message?.slice(0, 100),
+    })
+    return false
+  }
+
+  // (2) Non-quota retryable from failure sources (session.error, promptAsync.*):
+  // same-model retry with bounded exponential backoff. Falls through to the
+  // shared dispatch tail below with the CURRENT model — no chain advancement.
+  let sameModelRetry = false
+  if (isNonQuotaRetryable && task.model) {
+    const sameModelAttempt = task.sameModelRetryCount ?? 0
+    const delayMs = Math.min(1000 * 2 ** sameModelAttempt, 120_000)
+    task.sameModelRetryCount = sameModelAttempt + 1
+    deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — same-model retry (no chain advancement)", {
+      taskId: task.id,
+      source,
+      errorMessage: errorInfo.message?.slice(0, 100),
+      attempt: sameModelAttempt + 1,
+      delayMs,
+      model: `${task.model.providerID}/${task.model.modelID}`,
+    })
+    // NOTE: this await blocks the awaited callers (session.error, promptAsync
+    // launch/resume) up to 120s — acceptable, they own the failure handling.
+    // message.updated / session.status never reach here (bypass (1) above).
+    await new Promise((resolve) => setTimeout(resolve, delayMs))
+    // POST-DELAY REVALIDATION: the task may have been cancelled or completed
+    // during the delay — re-check the LIVE task object before dispatching, else
+    // we would re-prompt a dead task / abort whatever now owns the session.
+    if (task.status !== "running") {
+      deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task no longer running after backoff, skipping same-model re-dispatch", {
+        taskId: task.id,
+        status: task.status,
+      })
+      return false
+    }
+    sameModelRetry = true
+  }
+
+  // (3) Chain advancement: quota exhaustion ONLY.
   const canRetry =
-    (deps.shouldRetryError(errorInfo) || canUseProviderExhaustionFallback) &&
+    isQuotaExhaustion &&
     fallbackChain &&
     fallbackChain.length > 0 &&
     deps.hasMoreFallbacks(fallbackChain, task.attemptCount ?? 0)
 
-  if (!canRetry) return false
+  if (!canRetry && !sameModelRetry) return false
 
   const attemptCount = task.attemptCount ?? 0
   const providerModelsCache = deps.readProviderModelsCache()
@@ -108,7 +162,18 @@ export async function tryFallbackRetry(args: {
   let selectedAttemptCount = attemptCount
   let nextFallback: FallbackEntry | undefined
   let nextProviderID: string | undefined
-  while (fallbackChain && selectedAttemptCount < fallbackChain.length) {
+  if (sameModelRetry && task.model) {
+    // Same-model re-dispatch (EZ-PATCH: quota-only-fallback-bg): feed the shared
+    // dispatch tail the CURRENT model — chain position (selectedAttemptCount /
+    // task.attemptCount) untouched.
+    nextFallback = {
+      providers: [task.model.providerID],
+      model: task.model.modelID,
+      variant: task.model.variant,
+    }
+    nextProviderID = task.model.providerID
+  }
+  while (!sameModelRetry && fallbackChain && selectedAttemptCount < fallbackChain.length) {
     const candidate = deps.getNextFallback(fallbackChain, selectedAttemptCount)
     if (!candidate) break
     selectedAttemptCount++
