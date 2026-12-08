@@ -124,6 +124,26 @@ export function getRegisteredBackgroundTask(taskID: string): BackgroundTask | un
   return completedTask ? cloneRegisteredTask(completedTask) : undefined
 }
 
+// Reverse lookup (sessionID -> running task): the runtime-fallback hook uses
+// it to defer its non-quota same-model retry for sessions owned by a live
+// background task (the manager schedules its own bounded-backoff re-dispatch).
+export function findRunningBackgroundTaskBySessionID(sessionID: string): BackgroundTask | undefined {
+  const registry = getRegistry()
+  for (const getTask of registry.activeTasks.values()) {
+    const task = getTask()
+    if (task.status !== "running") {
+      continue
+    }
+    if (task.sessionId === sessionID) {
+      return task
+    }
+    if (task.attempts?.some((attempt) => attempt.sessionId === sessionID)) {
+      return task
+    }
+  }
+  return undefined
+}
+
 export function forgetBackgroundTask(taskID: string): void {
   const registry = getRegistry()
   registry.activeTasks.delete(taskID)

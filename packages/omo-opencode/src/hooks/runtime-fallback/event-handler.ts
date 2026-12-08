@@ -6,6 +6,7 @@ import { extractStatusCode, extractErrorName, classifyErrorType, isRetryableErro
 import { createFallbackState } from "./fallback-state"
 import { getFallbackModelsForSession } from "./fallback-models"
 import { SessionCategoryRegistry } from "../../shared/session-category-registry"
+import { findRunningBackgroundTaskBySessionID } from "../../features/background-agent/task-registry"
 import { isAbortError } from "../../shared/is-abort-error"
 import { resolveFallbackBootstrapModel } from "./fallback-bootstrap-model"
 import { dispatchFallbackRetry } from "./fallback-retry-dispatcher"
@@ -244,6 +245,15 @@ export function createEventHandler(deps: HookDeps, helpers: AutoRetryHelpers) {
 
     const errorType = classifyErrorType(error)
     if (errorType !== "quota_exceeded") {
+      // EZ-PATCH: quota-only-fallback-bg — single retry owner. A running
+      // background task owns this session's same-model retry (the manager
+      // schedules its own bounded-backoff re-dispatch); scheduling the hook's
+      // timer here would race two drivers against the same session. The
+      // quota path below is NOT affected.
+      if (findRunningBackgroundTaskBySessionID(sessionID)) {
+        log(`[${HOOK_NAME}] EZ-PATCH: quota-only-fallback-bg — background-managed session, manager owns same-model retry`, { sessionID })
+        return
+      }
       let state = sessionStates.get(sessionID)
       if (!state) {
         const initialModel = resolveFallbackBootstrapModel({

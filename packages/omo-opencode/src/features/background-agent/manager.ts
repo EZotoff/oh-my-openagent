@@ -1018,6 +1018,16 @@ export class BackgroundManager {
         if (await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.launch")) {
           return
         }
+        // EZ-PATCH: quota-only-fallback-bg — the retry backoff may have outlived
+        // the task (cancelled/completed by its owner while we slept). Do not
+        // overwrite that terminal state with launch-failure cleanup.
+        if (existingTask.status !== "running") {
+          log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized during retry backoff, skipping stale launch failure cleanup", {
+            taskId: existingTask.id,
+            status: existingTask.status,
+          })
+          return
+        }
 
         const errorMessage = errorInfo.message ?? (error instanceof Error ? error.message : String(error))
         const terminalError = errorMessage.includes("agent.name") || errorMessage.includes("undefined") || isAgentNotFoundError(error)
@@ -1471,6 +1481,16 @@ export class BackgroundManager {
         statusCode: extractErrorStatusCode(error),
       }
       if (await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.resume")) {
+        return
+      }
+      // EZ-PATCH: quota-only-fallback-bg — same stale-ownership guard as the
+      // launch path: a task cancelled/completed during the backoff keeps its
+      // real terminal status instead of being overwritten with "interrupt".
+      if (existingTask.status !== "running") {
+        log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized during retry backoff, skipping stale resume failure cleanup", {
+          taskId: existingTask.id,
+          status: existingTask.status,
+        })
         return
       }
 
@@ -2075,6 +2095,18 @@ export class BackgroundManager {
     }
 
     if (await this.tryFallbackRetry(task, errorInfo, "session.error")) {
+      return
+    }
+    // EZ-PATCH: quota-only-fallback-bg — the same-model backoff above can
+    // resolve false AFTER the task was cancelled/completed during the delay;
+    // that is a stale skip, not a real failure. Do not overwrite the task's
+    // real terminal status or notify the parent of a failure that did not
+    // happen on this attempt.
+    if (task.status !== "running") {
+      log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized during retry backoff, skipping stale failure cleanup", {
+        taskId: task.id,
+        status: task.status,
+      })
       return
     }
 
