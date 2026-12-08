@@ -92,9 +92,21 @@ export async function tryFallbackRetry(args: {
     source: string
     sessionID: string
   }) => void
+  // F3-fix round-3 (CRITICAL 1): the same-model ownership probe (or any
+  // revalidation site) may find a replacement attempt already owning the
+  // task — a competing retry owner re-drove it. Plain `false` is
+  // indistinguishable from a real failure at manager call sites, whose
+  // status-only guard then INTERRUPTS the replacement attempt. This
+  // callback marks the outcome as stale: call sites skip failure handling
+  // exactly like a deferral.
+  onStale?: (details: {
+    task: BackgroundTask
+    source: string
+    phase: string
+  }) => void
   deps?: Partial<FallbackRetryHandlerDeps>
 }): Promise<boolean> {
-  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred } = args
+  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred, onStale } = args
   const deps = { ...defaultFallbackRetryHandlerDeps, ...args.deps }
   const fallbackChain = task.fallbackChain
   const isRetryable = deps.shouldRetryError(errorInfo)
@@ -122,6 +134,7 @@ export async function tryFallbackRetry(args: {
     return task.status === "running" && task.currentAttemptID === sameModelOwnerAttemptID
   }
   const reportStaleSameModelOwnership = (phase: string): false => {
+    onStale?.({ task, source, phase })
     deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task lost running state or attempt ownership during same-model retry, skipping re-dispatch", {
       taskId: task.id,
       phase,
@@ -198,6 +211,10 @@ export async function tryFallbackRetry(args: {
     // current attempt; a competing retry owner re-dispatching during the
     // backoff changes currentAttemptID.
     if (task.currentAttemptID !== sameModelOwnerAttemptID) {
+      // F3-fix round-3 (CRITICAL 1): ownership loss, not a failure — report
+      // the stale outcome so manager call sites do not interrupt the
+      // replacement attempt that now owns the task.
+      onStale?.({ task, source, phase: "post-delay-attempt" })
       deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — attempt ownership changed during backoff, skipping same-model re-dispatch", {
         taskId: task.id,
         currentAttemptID: task.currentAttemptID,
@@ -445,6 +462,14 @@ export async function tryFallbackRetry(args: {
     }
     let inPlaceResult = await dispatchInPlacePrompt("defer")
     if (inPlaceResult.status === "active") {
+      // F3-fix round-3 (CRITICAL 2): the gate await above can straddle a
+      // cancellation or a competing retry owner's re-dispatch. The branch
+      // below submits a QUEUED prompt for this session — revalidate
+      // ownership immediately before that queue submission so a cancelled
+      // task's session does not receive the queued re-prompt.
+      if (!sameModelOwnershipValid()) {
+        return reportStaleSameModelOwnership("in-place-pre-active-queue")
+      }
       inPlaceResult = await dispatchInPlacePrompt()
     }
     if (inPlaceResult.status === "reserved") {

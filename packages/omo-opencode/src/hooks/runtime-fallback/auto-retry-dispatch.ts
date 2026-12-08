@@ -11,6 +11,7 @@ import {
   type InternalPromptDispatchResult,
 } from "../shared/prompt-async-gate"
 import { isAmbiguousPostDispatchPromptFailure } from "../../shared/prompt-failure-classifier"
+import { findRunningBackgroundTaskBySessionID } from "../../features/background-agent/task-registry"
 import { resolveOriginalUserRetryMetadata } from "./auto-retry-metadata"
 
 export function createAutoRetryDispatcher(
@@ -33,6 +34,22 @@ export function createAutoRetryDispatcher(
     resolvedAgent: string | undefined,
     source: string,
   ): Promise<AutoRetryDispatchOutcome> => {
+    // F3-fix round-3 (CRITICAL 3): the same-model hook timer's fire-time
+    // ownership check can pass and then an awaited message-history fetch (or
+    // a gate probe) precedes the actual dispatch — a background resume can
+    // acquire the session meanwhile, and the hook would double-drive it.
+    // Enforce ownership AT DISPATCH TIME: after all awaits, immediately
+    // before each dispatch call, re-run the background-task gate. Scoped to
+    // the same-model hook source: the quota dispatcher already guards with
+    // isTaskManagedSession BEFORE entry, so its path stays byte-identical.
+    const sameModelHookBlockedByBackgroundTask = (): boolean => {
+      if (source !== "session.error.same-model") return false
+      return findRunningBackgroundTaskBySessionID(sessionID) !== undefined
+    }
+    const abortIfBackgroundTaskOwnsSession = (): { accepted: false; status: "blocked"; reason: string } => {
+      log(`[${HOOK_NAME}] EZ-PATCH: quota-only-fallback-bg — background-managed session at dispatch time, manager owns same-model retry`, { sessionID })
+      return { accepted: false, status: "blocked", reason: "background task owns session at dispatch time" }
+    }
     if (sessionRetryInFlight.has(sessionID)) {
       log(`[${HOOK_NAME}] Retry already in flight, skipping (${source})`, { sessionID })
       return { accepted: false, status: "blocked", reason: "retry already in flight" }
@@ -131,11 +148,21 @@ export function createAutoRetryDispatcher(
         input: retryPromptInput,
       })
 
+      // F3-fix round-3 (CRITICAL 3): the message-history fetch above is an
+      // await — re-run the ownership gate immediately before the dispatch.
+      if (sameModelHookBlockedByBackgroundTask()) {
+        return abortIfBackgroundTaskOwnsSession()
+      }
       let promptResult = await dispatchRetryPrompt(`runtime-fallback:${source}`, "defer")
       if (promptResult.status === "active") {
         log(`[${HOOK_NAME}] Session active, queueing fallback dispatch (${source})`, {
           sessionID,
         })
+        if (sameModelHookBlockedByBackgroundTask()) {
+          // The gate await raced a background resume — do not submit the
+          // queued prompt for the manager-owned session.
+          return abortIfBackgroundTaskOwnsSession()
+        }
         promptResult = await dispatchRetryPrompt(`runtime-fallback:${source}:active-queue`)
         acceptedStatus = "queued"
       }
@@ -164,6 +191,11 @@ export function createAutoRetryDispatcher(
             maxAttempts: MAX_RESERVED_RETRIES,
           })
           await new Promise((r) => setTimeout(r, delay))
+          // F3-fix round-3 (CRITICAL 3): the reserved-retry backoff above is
+          // an await — re-run the ownership gate before re-attempting.
+          if (sameModelHookBlockedByBackgroundTask()) {
+            return abortIfBackgroundTaskOwnsSession()
+          }
           reservedResult = await dispatchRetryPrompt(
             `runtime-fallback:${source}:reserved-retry-${attempt + 1}`,
             "defer",

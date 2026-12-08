@@ -503,5 +503,121 @@ describe("tryFallbackRetry quota-only fallback gate (EZ-PATCH: quota-only-fallba
       expect(args.task.currentAttemptID).toBe("attempt-1")
       expect(args.task.attempts).toHaveLength(1)
     })
+
+  })
+
+  describe("(j) F3-fix round-3: attempt-ownership propagation at failure and dispatch boundaries", () => {
+    test("attempt ownership lost during the isSessionActive probe → onStale reported (stale outcome distinguishable from plain failure)", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs(
+        {
+          sessionId: "session-1",
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: "session-1",
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+      )
+      let resolveProbe: (active: boolean) => void = () => {}
+      const pendingProbe = new Promise<boolean>((resolve) => { resolveProbe = resolve })
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(() => pendingProbe)
+      const onStale = mock()
+
+      const retryPromise = tryFallbackRetry({ ...args, onStale })
+      await clock.advanceBy(1000)
+      // a replacement attempt was created by a competing retry owner while
+      // our probe was pending — this failure handling is stale, not a failure
+      args.task.currentAttemptID = "attempt-2"
+      resolveProbe(false)
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(onStale).toHaveBeenCalledTimes(1)
+      const staleDetails = onStale.mock.calls[0]?.[0] as { task: BackgroundTask; source: string; phase: string }
+      expect(staleDetails.task).toBe(args.task)
+      expect(staleDetails.source).toBe("session.error")
+      expect(staleDetails.phase).toBe("post-probe")
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.queuesByKey.size).toBe(0)
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+      expect(args.abortMock).not.toHaveBeenCalled()
+    })
+
+    test("in-place gate returns active and attempt ownership flipped during the gate await → no queued prompt submitted for the session", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const sessionID = "in-place-gate-race"
+      const promptAsyncMock = mock(async () => ({}))
+      let statusCalls = 0
+      let resolveGateStatus: (payload: unknown) => void = () => {}
+      const pendingGateStatus = new Promise<unknown>((resolve) => { resolveGateStatus = resolve })
+      const statusMock = mock(() => {
+        statusCalls += 1
+        return statusCalls === 1 ? pendingGateStatus : Promise.resolve({ data: {} })
+      })
+      const client = {
+        session: {
+          abort: mock(async () => ({})),
+          promptAsync: promptAsyncMock,
+          messages: mock(async () => ({
+            data: [
+              {
+                info: { role: "user", parts: [{ type: "text", text: "test prompt" }] },
+                parts: [{ type: "text", text: "test prompt" }],
+              },
+            ],
+          })),
+          status: statusMock,
+        },
+      } as never
+      const args = createRetryArgs(
+        {
+          sessionId: sessionID,
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: sessionID,
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+      )
+      ;(args as { client: unknown }).client = client
+      ;(args.deps as { hasVisibleAssistantResponse: ReturnType<typeof mock> }).hasVisibleAssistantResponse = mock(async () => false)
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(async () => false)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      // the in-place re-prompt's first (defer) gate call is pending on its
+      // session-status probe — park there
+      for (let i = 0; i < 40 && statusCalls === 0; i += 1) {
+        await Promise.resolve()
+      }
+      expect(statusCalls).toBe(1)
+      // a competing retry owner created a replacement attempt while the gate
+      // await was pending
+      args.task.currentAttemptID = "attempt-3"
+      // the gate now reports the session ACTIVE — the current code proceeds to
+      // submit a queued prompt for a session no longer owned by this flow
+      resolveGateStatus({ data: { [sessionID]: { type: "running" } } })
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(promptAsyncMock).not.toHaveBeenCalled()
+    })
   })
 })
