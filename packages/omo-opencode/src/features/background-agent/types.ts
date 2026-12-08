@@ -66,6 +66,7 @@ export interface BackgroundTask {
   /** Number of fallback retry attempts made */
   attemptCount?: number
   /** Same-model retry backoff counter; never advances attemptCount */
+  // EZ-PATCH: quota-only-fallback-bg — backoff counter for same-model re-dispatch
   sameModelRetryCount?: number
   /** Active concurrency slot key */
   concurrencyKey?: string

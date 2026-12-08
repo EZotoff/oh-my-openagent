@@ -58,6 +58,7 @@ function addRetryTaskToast(input: {
   })
 }
 
+// EZ-PATCH: quota-only-fallback-bg — quota-only gate; non-quota poll errors return to parent session
 function shouldRetryPollErrorWithFallback(pollError: string, deps: SyncTaskDeps): boolean {
   const errorInfo = { message: pollError }
   return deps.isProviderExhaustionFallbackEligible?.(errorInfo) ?? false
