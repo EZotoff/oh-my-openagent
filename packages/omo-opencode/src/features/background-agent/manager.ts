@@ -2201,16 +2201,23 @@ export class BackgroundManager {
     if (sessionId) {
       const sessionStillAlive = await this.verifySessionExists(sessionId)
       if (sessionStillAlive && !isTerminalSessionError(errorInfo)) {
-        // F3-fix round-5 (R1): the transient exit is only for failures whose
-        // retry flow did NOT commit a retry attempt (ownedAttemptID unset, or
-        // still the pre-retry attempt this handler took over). When the flow
-        // DID commit an attempt and its dispatch failed (plain-false return),
-        // exiting here would orphan that attempt: no finalize, no parent
-        // notification — the task hangs. Fall through to the ownership-gated
-        // failure cleanup below (it skips if the attempt was replaced).
-        const retryCommittedAttempt = errorFallback.ownedAttemptID !== undefined
+        // F3-fix round-5 (R1), narrowed round-7 (CRITICAL): the
+        // finalize+notify fall-through is only for SAME-MODEL retries whose
+        // committed attempt's dispatch failed (plain-false return) — exiting
+        // there would orphan that attempt (no finalize, no parent
+        // notification — the task hangs). A QUOTA committed-dispatch failure
+        // must NOT take that path: quota errors are non-terminal
+        // (error-classifier) and the task-level flow keeps its legacy
+        // transient-exit semantics ("treating as transient", no finalize, no
+        // parent notification) — quota behavior identity. The gate therefore
+        // keys on retry KIND (ownedAttemptSameModel), not attempt identity
+        // alone: committed+sameModel falls through to the ownership-gated
+        // failure cleanup below (it skips if the attempt was replaced);
+        // committed+quota and uncommitted both exit as transient.
+        const retryCommittedSameModelAttempt = errorFallback.ownedAttemptID !== undefined
           && errorFallback.ownedAttemptID !== failureHandlingAttemptID
-        if (!retryCommittedAttempt) {
+          && errorFallback.ownedAttemptSameModel === true
+        if (!retryCommittedSameModelAttempt) {
           this.logger("[background-agent] session.error received but session still alive, treating as transient:", {
             taskId: task.id,
             sessionId,
@@ -2299,7 +2306,7 @@ export class BackgroundManager {
     task: BackgroundTask,
     errorInfo: { name?: string; message?: string; statusCode?: number },
     source: string,
-  ): Promise<{ retried: boolean; deferred: boolean; stale: boolean; ownedAttemptID?: string }> {
+  ): Promise<{ retried: boolean; deferred: boolean; stale: boolean; ownedAttemptID?: string; ownedAttemptSameModel?: boolean }> {
     const previousSessionID = task.sessionId
     let retrySummary: string | undefined
     let retryInPlace = false
@@ -2317,7 +2324,14 @@ export class BackgroundManager {
   // gate failure cleanup on THIS attempt still owning the task, so a
   // genuine in-place dispatch failure (plain false) does not orphan the
   // running attempt.
+  // F3-fix round-7 (CRITICAL): the retry KIND flag reported alongside the
+  // owned attempt — true only when the committed attempt came from the
+  // same-model (non-quota) retry path. The session.error transient-exit
+  // gate keys the finalize+notify fall-through on this, not on attempt
+  // identity alone, so quota committed-dispatch failures keep legacy
+  // transient-exit semantics.
   let ownedAttemptID: string | undefined
+  let ownedAttemptSameModel = false
   const result = tryFallbackRetry({
       task,
       errorInfo,
@@ -2336,8 +2350,9 @@ export class BackgroundManager {
           sessionID,
         })
       },
-      onOwnedAttempt: ({ attemptID }) => {
+      onOwnedAttempt: ({ attemptID, sameModel }) => {
         ownedAttemptID = attemptID
+        ownedAttemptSameModel = sameModel === true
       },
       onStale: ({ phase }) => {
         stale = true
@@ -2380,7 +2395,7 @@ export class BackgroundManager {
       clearDelegatedChildSessionBootstrap(previousSessionID)
       subagentSessions.delete(previousSessionID)
     }
-    return { retried, deferred, stale, ownedAttemptID }
+    return { retried, deferred, stale, ownedAttemptID, ownedAttemptSameModel }
   }
 
   markForNotification(task: BackgroundTask): void {

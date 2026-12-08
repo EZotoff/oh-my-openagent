@@ -18,7 +18,7 @@ type ManagerWithInternals = {
     task: BackgroundTask,
     errorInfo: { name?: string; message?: string; statusCode?: number },
     source: string,
-  ) => Promise<{ retried: boolean; deferred: boolean; stale: boolean; ownedAttemptID?: string }>
+  ) => Promise<{ retried: boolean; deferred: boolean; stale: boolean; ownedAttemptID?: string; ownedAttemptSameModel?: boolean }>
 }
 
 function cast<T>(value: unknown): T {
@@ -69,7 +69,73 @@ afterEach(() => {
   restoreRuntimeFallbackTestClock()
 })
 
-describe("BackgroundManager transient-exit gate after committed-dispatch failure (EZ-PATCH: quota-only-fallback-bg, F3-fix round-5)", () => {
+describe("BackgroundManager transient-exit gate after committed-dispatch failure (EZ-PATCH: quota-only-fallback-bg, F3-fix round-5, retry-kind-aware round-7)", () => {
+  test("#given a QUOTA-classified committed in-place dispatch failure with a still-alive session and a non-terminal error #when session.error failure handling resumes #then legacy transient exit (no finalize, no parent notification)", async () => {
+    // given - F3-fix round-7 (CRITICAL): the committed attempt came from the
+    // QUOTA chain-advancement path, not the same-model retry path. The
+    // round-5 gate keyed on attempt identity alone, so this quota
+    // committed-dispatch failure fell through to finalize+notify, breaking
+    // quota behavior identity (quota errors are non-terminal per
+    // error-classifier: the task-level flow keeps its legacy transient
+    // exit). Retry-kind fix: only same-model commits take the finalize path.
+    const sessionID = "ses-quota-committed-transient"
+    const QUOTA_MESSAGE = "Out of credits"
+    const promptAsyncMock = mock(async () => {
+      throw new Error("in-place quota re-prompt rejected by server")
+    })
+    const client = {
+      session: {
+        get: async () => ({ data: { directory: tmpdir() } }),
+        create: async () => ({ data: { id: sessionID } }),
+        prompt: async () => ({}),
+        promptAsync: promptAsyncMock,
+        abort: async () => ({}),
+        messages: async () => ({ data: [] }),
+        status: async () => ({ data: {} }),
+      },
+    }
+    const manager = new BackgroundManager({ pluginContext: cast<PluginInput>({ client, directory: tmpdir() }) })
+    const internals = cast<ManagerWithInternals>(manager)
+    const task = createRunningTask({
+      id: "task-quota-committed",
+      sessionId: sessionID,
+      attempts: createAttempt(sessionID, "attempt-1"),
+      currentAttemptID: "attempt-1",
+    })
+    const notifySpy = spyOn(internals, "notifyParentSession").mockImplementation(async () => {})
+    // the session shell still verifies as alive
+    const verifySpy = spyOn(internals, "verifySessionExists").mockImplementation(async () => true)
+
+    const clock = installRuntimeFallbackTestClock(0)
+
+    // when - a quota exhaustion session.error commits an in-place retry
+    // attempt (chain advancement, no same-model backoff) whose re-prompt
+    // dispatch genuinely fails; the session still looks alive and the
+    // error is non-terminal.
+    const handling = internals.handleSessionErrorEvent({
+      task,
+      errorInfo: { name: "APITestError", message: QUOTA_MESSAGE, statusCode: 402 },
+      errorName: "APITestError",
+      errorMessage: QUOTA_MESSAGE,
+    })
+    await Promise.resolve()
+    await clock.advanceBy(1000)
+    await handling
+    await flushMicrotasks()
+
+    // then - legacy transient exit: the quota committed attempt keeps the
+    // pre-round-5 semantics (no finalize, no parent notification) even
+    // though a retry attempt was committed and its dispatch failed.
+    expect(promptAsyncMock).toHaveBeenCalledTimes(1)
+    expect(task.currentAttemptID).not.toBe("attempt-1")
+    expect(task.status).toBe("running")
+    expect(task.error).toBeUndefined()
+    expect(notifySpy).toHaveBeenCalledTimes(0)
+    expect(verifySpy).toHaveBeenCalledTimes(1)
+
+    manager.shutdown()
+  })
+
   test("#given a committed in-place dispatch failure with a still-alive session and a transient error #when session.error failure handling resumes #then cleanup and parent failure notification RUN (no hang)", async () => {
     // given - the retry flow committed its in-place retry attempt and the
     // re-prompt dispatch genuinely FAILED, but the session still verifies as

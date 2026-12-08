@@ -109,7 +109,11 @@ export async function tryFallbackRetry(args: {
   // attempt this flow creates at commit. Manager call sites gate failure
   // cleanup on THAT attempt still owning the task, so a genuine in-place
   // dispatch failure (plain false) does not orphan the running attempt.
-  onOwnedAttempt?: (details: { attemptID: string | undefined }) => void
+  // F3-fix round-7 (CRITICAL): `sameModel` is the retry KIND the committed
+  // attempt came from — true only when the same-model (non-quota) path
+  // committed it. A quota chain commit reports false so the manager's
+  // transient-exit gate keeps legacy quota semantics.
+  onOwnedAttempt?: (details: { attemptID: string | undefined; sameModel: boolean }) => void
   deps?: Partial<FallbackRetryHandlerDeps>
 }): Promise<boolean> {
   const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred, onStale, onOwnedAttempt } = args
@@ -122,7 +126,7 @@ export async function tryFallbackRetry(args: {
   // F3-fix round-4 (CRITICAL 1): report the attempt identity at entry — the
   // failing attempt this handler took over. Updated at commit points below
   // when ownership transfers to the retry attempt this flow creates.
-  onOwnedAttempt?.({ attemptID: task.currentAttemptID })
+  onOwnedAttempt?.({ attemptID: task.currentAttemptID, sameModel: false })
 
   // F3-fix round-2 (CRITICAL 1): every await in the same-model path (backoff,
   // session probes, output checks) can straddle a cancellation or a competing
@@ -421,7 +425,7 @@ export async function tryFallbackRetry(args: {
     // F3-fix round-4 (CRITICAL 1): ownership transferred to the created
     // in-place retry attempt — report it so manager call sites can gate
     // failure cleanup on this attempt.
-    onOwnedAttempt?.({ attemptID: task.currentAttemptID })
+    onOwnedAttempt?.({ attemptID: task.currentAttemptID, sameModel: sameModelRetry })
 
     onRetrying?.({
       task,
@@ -560,7 +564,7 @@ export async function tryFallbackRetry(args: {
   sameModelRetryCommitted = true
   // F3-fix round-4 (CRITICAL 1): ownership transferred to the scheduled
   // retry attempt — report it (same contract as the in-place commit above).
-  onOwnedAttempt?.({ attemptID: task.currentAttemptID })
+  onOwnedAttempt?.({ attemptID: task.currentAttemptID, sameModel: sameModelRetry })
 
   task.queuedAt = new Date()
   task.retryNotification = {
