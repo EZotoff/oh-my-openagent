@@ -9,6 +9,7 @@ import { resolveFallbackBootstrapModel } from "./fallback-bootstrap-model"
 import { dispatchFallbackRetry } from "./fallback-retry-dispatcher"
 import { hasVisibleAssistantResponse } from "./visible-assistant-response"
 import { subagentSessions, emitSyntheticSessionError } from "../../features/claude-code-session-state"
+import { findRunningBackgroundTaskBySessionID } from "../../features/background-agent/task-registry"
 import { resolveMessageEventSessionID } from "../../shared/event-session-id"
 import { normalizeModelToCanonicalString } from "./normalize-model"
 
@@ -139,6 +140,15 @@ export function createMessageUpdateHandler(deps: HookDeps, helpers: AutoRetryHel
       const agent = info?.agent as string | undefined
       const resolvedAgent = await helpers.resolveAgentForSessionFromContext(sessionID, agent)
       if (errorType !== "quota_exceeded") {
+        // EZ-PATCH: quota-only-fallback-bg — single retry owner. A running
+        // background task owns this session's same-model retry (the manager
+        // schedules its own bounded-backoff re-dispatch); scheduling the hook's
+        // timer here would race two drivers against the same session. The
+        // quota path below is NOT affected.
+        if (findRunningBackgroundTaskBySessionID(sessionID)) {
+          log(`[${HOOK_NAME}] EZ-PATCH: quota-only-fallback-bg — background-managed session, manager owns same-model retry`, { sessionID })
+          return
+        }
         if (!state) {
           const initialModel = resolveFallbackBootstrapModel({
             sessionID,
