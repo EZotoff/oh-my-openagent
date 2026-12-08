@@ -47,6 +47,11 @@ type InternalPromptDispatchCommonArgs<TInput> = {
   readonly dispatchTimeoutMs?: number
   readonly checkStatus?: boolean
   readonly checkToolState?: boolean
+  // F3-fix round-4 (CRITICAL 2): optional caller-supplied ownership
+  // recheck invoked by the gate immediately before its direct-send sites.
+  // Returning false skips the send (result status "ownership-lost").
+  // Only the same-model retry path wires it; unset = no behavior change.
+  readonly ownershipRecheck?: (sessionID: string) => boolean
 }
 
 export type InternalPromptDispatchArgs<TInput = PromptAsyncInput> = InternalPromptDispatchCommonArgs<TInput> & (
@@ -69,6 +74,9 @@ export type InternalPromptDispatchResult =
   | { readonly status: "reserved"; readonly reservedBy: string }
   | { readonly status: "unavailable" }
   | { readonly status: "failed"; readonly error: unknown; readonly dispatchAttempted: boolean }
+  // F3-fix round-4 (CRITICAL 2): the caller-supplied ownership recheck
+  // failed immediately before the send — the prompt was NOT dispatched.
+  | { readonly status: "ownership-lost" }
 
 export type PromptAsyncGateResult = InternalPromptDispatchResult
 

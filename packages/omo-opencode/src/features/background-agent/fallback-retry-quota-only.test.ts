@@ -620,4 +620,110 @@ describe("tryFallbackRetry quota-only fallback gate (EZ-PATCH: quota-only-fallba
       expect(promptAsyncMock).not.toHaveBeenCalled()
     })
   })
+
+  describe("(k) F3-fix round-4: send-time ownership recheck on the gate's direct-send path", () => {
+    test("same-model in-place re-prompt: ownership transfers during the gate's session-status probe → the gate intercepts the send (no promptAsync call)", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const sessionID = "in-place-send-recheck-race"
+      const promptAsyncMock = mock(async () => ({}))
+      let statusCalls = 0
+      let resolveGateStatus: (payload: unknown) => void = () => {}
+      const pendingGateStatus = new Promise<unknown>((resolve) => { resolveGateStatus = resolve })
+      const statusMock = mock(() => {
+        statusCalls += 1
+        // call 1: the in-place re-prompt gate's liveness probe (parks)
+        return statusCalls === 1 ? pendingGateStatus : Promise.resolve({ data: {} })
+      })
+      const client = {
+        session: {
+          abort: mock(async () => ({})),
+          promptAsync: promptAsyncMock,
+          messages: mock(async () => ({ data: [] })),
+          status: statusMock,
+        },
+      } as never
+      const args = createRetryArgs(
+        {
+          sessionId: sessionID,
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: sessionID,
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+      )
+      ;(args as { client: unknown }).client = client
+      ;(args.deps as { hasVisibleAssistantResponse: ReturnType<typeof mock> }).hasVisibleAssistantResponse = mock(async () => false)
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(async () => false)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      // the in-place re-prompt's first (defer) gate call is pending on its
+      // session-status probe — park there
+      for (let i = 0; i < 40 && statusCalls === 0; i += 1) {
+        await Promise.resolve()
+      }
+      expect(statusCalls).toBe(1)
+      // the manager takes the session over while the gate probe is pending:
+      // a replacement attempt now owns the task
+      args.task.currentAttemptID = "attempt-foreign"
+      // the probe resolves INACTIVE — the pre-round-4 gate would proceed to
+      // SEND (double-drive); the send-time recheck must intercept it
+      resolveGateStatus({ data: {} })
+      const result = await retryPromise
+
+      expect(result).toBe(false)
+      expect(promptAsyncMock).not.toHaveBeenCalled()
+    })
+
+    test("quota in-place re-prompt: same ownership transfer during the gate probe → the gate still sends (quota path byte-identical, no recheck wired)", async () => {
+      const sessionID = "in-place-send-recheck-quota"
+      const promptAsyncMock = mock(async () => ({}))
+      const statusMock = mock(async () => ({ data: {} }))
+      const client = {
+        session: {
+          abort: mock(async () => ({})),
+          promptAsync: promptAsyncMock,
+          messages: mock(async () => ({ data: [] })),
+          status: statusMock,
+        },
+      } as never
+      const args = createRetryArgs(
+        {
+          sessionId: sessionID,
+          attempts: [
+            {
+              attemptId: "attempt-1",
+              attemptNumber: 1,
+              sessionId: sessionID,
+              providerId: "provider-a",
+              modelId: "original-model",
+              status: "running",
+              startedAt: new Date(),
+            },
+          ],
+          currentAttemptID: "attempt-1",
+        },
+        "session.error",
+        QUOTA_MESSAGE,
+      )
+      ;(args as { client: unknown }).client = client
+      ;(args.deps as { hasVisibleAssistantResponse: ReturnType<typeof mock> }).hasVisibleAssistantResponse = mock(async () => false)
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(async () => false)
+
+      const result = await tryFallbackRetry(args)
+      // the quota path leaves the recheck undefined: even with ownership
+      // transferred mid-probe, the dispatch behavior is byte-identical
+      expect(result).toBe(true)
+      expect(promptAsyncMock).toHaveBeenCalledTimes(1)
+    })
+  })
 })

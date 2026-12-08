@@ -23,6 +23,11 @@ export async function dispatchAfterSessionIdle<TInput>(args: {
   readonly dispatchTimeoutMs: number
   readonly checkStatus: boolean
   readonly checkToolState: boolean
+  // F3-fix round-4 (CRITICAL 2): optional caller-supplied ownership
+  // recheck, invoked immediately before the direct send (after the
+  // session-status probe and tool-state check). Returning false skips the
+  // send entirely — the result is { status: "ownership-lost" }.
+  readonly ownershipRecheck?: (sessionID: string) => boolean
   readonly dispatch: (input: TInput) => Promise<unknown>
 }): Promise<InternalPromptDispatchResult> {
   const {
@@ -38,6 +43,7 @@ export async function dispatchAfterSessionIdle<TInput>(args: {
     dispatchTimeoutMs,
     checkStatus,
     checkToolState,
+    ownershipRecheck,
     dispatch,
   } = args
 
@@ -105,6 +111,16 @@ export async function dispatchAfterSessionIdle<TInput>(args: {
         source,
       })
       return { status: "active" }
+    }
+
+    // F3-fix round-4 (CRITICAL 2): revalidate caller ownership immediately
+    // before the direct send. The probe above is an await — the session's
+    // driving ownership can transfer while it is pending (the manager can
+    // take the session over mid-probe); sending then would double-drive the
+    // session at the lowest level. Skipped entirely when unset.
+    if (ownershipRecheck && !ownershipRecheck(sessionID)) {
+      log(`[prompt-async-gate] ${sessionName} skipped because ownership recheck failed before dispatch`, { sessionID, source })
+      return { status: "ownership-lost" }
     }
 
     log(`[prompt-async-gate] ${sessionName} dispatching`, { sessionID, source })

@@ -1019,6 +1019,11 @@ export class BackgroundManager {
         // failure BEFORE awaiting the retry — the post-await guard compares
         // against it so a replacement attempt created during the backoff is
         // not treated as this failure's attempt.
+        // F3-fix round-4 (CRITICAL 1): the guard below additionally accepts the
+        // retry-owned attempt the handler reports (ownedAttemptID) — a genuine
+        // in-place dispatch FAILURE after the handler committed its retry
+        // attempt must still run cleanup (sanctioned quota-path delta);
+        // cleanup is gated on the OWNED attempt still owning the task.
         const launchPreRetryAttemptID = existingTask.currentAttemptID
         const launchFallback = await this.tryFallbackRetry(existingTask, errorInfo, "promptAsync.launch")
         if (launchFallback.retried) {
@@ -1041,7 +1046,14 @@ export class BackgroundManager {
         // overwrite that terminal state with launch-failure cleanup. Also
         // revalidate the attempt identity: a running task under a NEW attempt
         // is owned by that attempt's failure handling, not this one.
-        if (existingTask.status !== "running" || existingTask.currentAttemptID !== launchPreRetryAttemptID) {
+        if (existingTask.status !== "running" || existingTask.currentAttemptID !== (launchFallback.ownedAttemptID ?? launchPreRetryAttemptID)) {
+          log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized or re-driven during retry backoff, skipping stale launch failure cleanup", {
+            taskId: existingTask.id,
+            status: existingTask.status,
+            currentAttemptID: existingTask.currentAttemptID,
+            preRetryAttemptID: launchPreRetryAttemptID,
+            ownedAttemptID: launchFallback.ownedAttemptID,
+          })
           log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized or re-driven during retry backoff, skipping stale launch failure cleanup", {
             taskId: existingTask.id,
             status: existingTask.status,
@@ -1519,12 +1531,11 @@ export class BackgroundManager {
         // do not interrupt it (the status-only guard would pass).
         return
       }
-      // EZ-PATCH: quota-only-fallback-bg — same stale-ownership guard as the
-      // launch path: a task cancelled/completed during the backoff keeps its
-      // real terminal status instead of being overwritten with "interrupt";
-      // a running task under a NEW attempt is owned by that attempt's
-      // failure handling, not this one.
-      if (existingTask.status !== "running" || existingTask.currentAttemptID !== resumePreRetryAttemptID) {
+      // F3-fix round-4 (CRITICAL 1): the guard also accepts the retry-owned
+      // attempt the handler reports (ownedAttemptID) — a genuine in-place
+      // dispatch failure after the handler committed its retry attempt must
+      // still run cleanup; gated on the OWNED attempt still owning the task.
+      if (existingTask.status !== "running" || existingTask.currentAttemptID !== (resumeFallback.ownedAttemptID ?? resumePreRetryAttemptID)) {
         log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized or re-driven during retry backoff, skipping stale resume failure cleanup", {
           taskId: existingTask.id,
           status: existingTask.status,
@@ -2163,7 +2174,7 @@ export class BackgroundManager {
     // real terminal status or notify the parent of a failure that did not
     // happen on this attempt. The attempt check covers a replacement attempt
     // created during the backoff (task running under a NEW attempt ID).
-    if (task.status !== "running" || task.currentAttemptID !== failureHandlingAttemptID) {
+    if (task.status !== "running" || task.currentAttemptID !== (errorFallback.ownedAttemptID ?? failureHandlingAttemptID)) {
       log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized or re-driven during retry backoff, skipping stale failure cleanup", {
         taskId: task.id,
         status: task.status,
@@ -2212,7 +2223,7 @@ export class BackgroundManager {
     // owner's re-dispatch) landing while it is pending must not be overwritten
     // by the finalization below. Second guard, immediately before the
     // finalization write and the parent failure notification queueing.
-    if (task.status !== "running" || task.currentAttemptID !== failureHandlingAttemptID) {
+    if (task.status !== "running" || task.currentAttemptID !== (errorFallback.ownedAttemptID ?? failureHandlingAttemptID)) {
       log("[background-agent] EZ-PATCH: quota-only-fallback-bg — task finalized during session verification, skipping stale failure cleanup", {
         taskId: task.id,
         status: task.status,
@@ -2277,7 +2288,7 @@ export class BackgroundManager {
     task: BackgroundTask,
     errorInfo: { name?: string; message?: string; statusCode?: number },
     source: string,
-  ): Promise<{ retried: boolean; deferred: boolean; stale: boolean }> {
+  ): Promise<{ retried: boolean; deferred: boolean; stale: boolean; ownedAttemptID?: string }> {
     const previousSessionID = task.sessionId
     let retrySummary: string | undefined
     let retryInPlace = false
@@ -2288,9 +2299,15 @@ export class BackgroundManager {
     // F3-fix round-3 (CRITICAL 1): ownership loss to a replacement attempt is
     // reported as false + onStale — call sites treat it exactly like a
     // deferral (no finalize, no interrupt, no parent notification).
-    let deferred = false
-    let stale = false
-    const result = tryFallbackRetry({
+  let deferred = false
+  let stale = false
+  // F3-fix round-4 (CRITICAL 1): the retry-owned attempt ID reported by the
+  // handler (entry attempt, then the retry attempt at commit). Call sites
+  // gate failure cleanup on THIS attempt still owning the task, so a
+  // genuine in-place dispatch failure (plain false) does not orphan the
+  // running attempt.
+  let ownedAttemptID: string | undefined
+  const result = tryFallbackRetry({
       task,
       errorInfo,
       source,
@@ -2307,6 +2324,9 @@ export class BackgroundManager {
           source,
           sessionID,
         })
+      },
+      onOwnedAttempt: ({ attemptID }) => {
+        ownedAttemptID = attemptID
       },
       onStale: ({ phase }) => {
         stale = true
@@ -2349,7 +2369,7 @@ export class BackgroundManager {
       clearDelegatedChildSessionBootstrap(previousSessionID)
       subagentSessions.delete(previousSessionID)
     }
-    return { retried, deferred, stale }
+    return { retried, deferred, stale, ownedAttemptID }
   }
 
   markForNotification(task: BackgroundTask): void {

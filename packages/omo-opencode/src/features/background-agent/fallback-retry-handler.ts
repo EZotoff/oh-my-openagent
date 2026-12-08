@@ -104,14 +104,25 @@ export async function tryFallbackRetry(args: {
     source: string
     phase: string
   }) => void
+  // F3-fix round-4 (CRITICAL 1): reports the attempt ID this retry flow
+  // currently drives — the task's current attempt at entry, then the retry
+  // attempt this flow creates at commit. Manager call sites gate failure
+  // cleanup on THAT attempt still owning the task, so a genuine in-place
+  // dispatch failure (plain false) does not orphan the running attempt.
+  onOwnedAttempt?: (details: { attemptID: string | undefined }) => void
   deps?: Partial<FallbackRetryHandlerDeps>
 }): Promise<boolean> {
-  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred, onStale } = args
+  const { task, errorInfo, source, concurrencyManager, client, idleDeferralTimers, queuesByKey, processKey, onRetrying, onDeferred, onStale, onOwnedAttempt } = args
   const deps = { ...defaultFallbackRetryHandlerDeps, ...args.deps }
   const fallbackChain = task.fallbackChain
   const isRetryable = deps.shouldRetryError(errorInfo)
   const isQuotaExhaustion = deps.isProviderExhaustionFallbackEligible(errorInfo)
   const isNonQuotaRetryable = !isQuotaExhaustion && isRetryable
+
+  // F3-fix round-4 (CRITICAL 1): report the attempt identity at entry — the
+  // failing attempt this handler took over. Updated at commit points below
+  // when ownership transfers to the retry attempt this flow creates.
+  onOwnedAttempt?.({ attemptID: task.currentAttemptID })
 
   // F3-fix round-2 (CRITICAL 1): every await in the same-model path (backoff,
   // session probes, output checks) can straddle a cancellation or a competing
@@ -407,6 +418,10 @@ export async function tryFallbackRetry(args: {
     // later revalidations compare against it.
     sameModelOwnerAttemptID = task.currentAttemptID
     sameModelRetryCommitted = true
+    // F3-fix round-4 (CRITICAL 1): ownership transferred to the created
+    // in-place retry attempt — report it so manager call sites can gate
+    // failure cleanup on this attempt.
+    onOwnedAttempt?.({ attemptID: task.currentAttemptID })
 
     onRetrying?.({
       task,
@@ -437,6 +452,11 @@ export async function tryFallbackRetry(args: {
       // checkToolState would see the dead turn as active forever (same rationale
       // as auto-retry-dispatch).
       checkToolState: false,
+      // F3-fix round-4 (CRITICAL 2): same-model re-prompts only — the gate
+      // revalidates this flow's attempt ownership immediately before its
+      // direct send (the session-status probe await can straddle a takeover).
+      // The quota path leaves it unset: dispatch behavior byte-identical.
+      ...(sameModelRetry ? { ownershipRecheck: () => sameModelOwnershipValid() } : {}),
       ...(queueBehavior ? { queueBehavior } : {}),
       // The gate's 5s semantic-dedupe hold remembers FAILED prompts; a
       // per-attempt unique key keeps the re-prompt from being swallowed.
@@ -538,6 +558,9 @@ export async function tryFallbackRetry(args: {
   // later revalidations compare against it.
   sameModelOwnerAttemptID = task.currentAttemptID
   sameModelRetryCommitted = true
+  // F3-fix round-4 (CRITICAL 1): ownership transferred to the scheduled
+  // retry attempt — report it (same contract as the in-place commit above).
+  onOwnedAttempt?.({ attemptID: task.currentAttemptID })
 
   task.queuedAt = new Date()
   task.retryNotification = {
