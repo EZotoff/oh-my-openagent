@@ -296,4 +296,67 @@ describe("tryFallbackRetry quota-only fallback gate (EZ-PATCH: quota-only-fallba
       })
     }
   })
+
+  describe("(g) F5 same-model path preserves the exact model ID (no provider aliasing)", () => {
+    test("same-model re-dispatch skips transformModelForProvider: google/gemini-3-flash retries as gemini-3-flash, NOT gemini-3-flash-preview", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs(
+        { model: { providerID: "google", modelID: "gemini-3-flash" }, concurrencyKey: "google/gemini-3-flash" },
+        "session.error",
+      )
+      // non-identity transform, mirroring the real google aliasing
+      ;(args.deps as { transformModelForProvider: ReturnType<typeof mock> }).transformModelForProvider =
+        mock((provider: string, model: string) =>
+          provider === "google" && model === "gemini-3-flash" ? "gemini-3-flash-preview" : model)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      const result = await retryPromise
+
+      expect(result).toBe(true)
+      expect(args.task.sameModelRetryCount).toBe(1)
+      const queue = args.queuesByKey.get("google/gemini-3-flash")
+      expect(queue).toHaveLength(1)
+      // EXACT model ID preserved — the failed model is the re-dispatched model
+      expect(queue![0].input.model).toEqual({ providerID: "google", modelID: "gemini-3-flash", variant: undefined })
+    })
+
+    test("control: quota chain advancement still applies the provider transform", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs({ sessionId: "session-1" }, "session.error", QUOTA_MESSAGE)
+      ;(args.deps as { transformModelForProvider: ReturnType<typeof mock> }).transformModelForProvider =
+        mock((provider: string, model: string) =>
+          provider === "provider-a" && model === "fallback-model-1" ? "fallback-model-1-preview" : model)
+
+      // quota path has no backoff: resolves without clock advance
+      const result = await tryFallbackRetry(args)
+
+      expect(result).toBe(true)
+      expect(args.task.attemptCount).toBe(1)
+      const queue = args.queuesByKey.get("provider-a/fallback-model-1-preview")
+      expect(queue).toHaveLength(1)
+      expect(queue![0].input.model).toEqual({ providerID: "provider-a", modelID: "fallback-model-1-preview", variant: undefined })
+    })
+  })
+
+  describe("(h) F3 session re-activated by another retry owner during backoff", () => {
+    test("isSessionActive true post-delay → defers (true), no dispatch, no abort, no re-prompt", async () => {
+      const clock = installRuntimeFallbackTestClock(0)
+      const args = createRetryArgs({ sessionId: "session-1" }, "session.error")
+      ;(args.deps as { isSessionActive: ReturnType<typeof mock> }).isSessionActive = mock(async () => true)
+
+      const retryPromise = tryFallbackRetry(args)
+      await clock.advanceBy(1000)
+      const result = await retryPromise
+
+      expect(result).toBe(true)
+      // deferred to the in-flight retry owner: nothing dispatched or aborted
+      expect(args.processKey).not.toHaveBeenCalled()
+      expect(args.queuesByKey.size).toBe(0)
+      expect(args.promptAsyncMock).not.toHaveBeenCalled()
+      expect(args.abortMock).not.toHaveBeenCalled()
+      expect(args.task.attemptCount).toBe(0)
+      expect(args.task.sameModelRetryCount).toBe(1)
+    })
+  })
 })

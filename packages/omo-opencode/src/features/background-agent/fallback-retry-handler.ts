@@ -127,6 +127,15 @@ export async function tryFallbackRetry(args: {
     // launch/resume) up to 120s — acceptable, they own the failure handling.
     // message.updated / session.status never reach here (bypass (1) above).
     await new Promise((resolve) => setTimeout(resolve, delayMs))
+    // POST-DELAY OWNERSHIP RECHECK (EZ-PATCH: quota-only-fallback-bg): during
+    // our backoff the runtime-fallback hook's same-model retry may have
+    // re-prompted this child session (its non-quota path has no
+    // isTaskManagedSession guard — only the quota path checks it, in
+    // fallback-retry-dispatcher.ts). If the failed session is ACTIVE again,
+    // another retry owner already restarted it on the same model: aborting /
+    // re-dispatching on top of it would kill that in-flight retry
+    // (double-drive). Return true — the retry is in flight; the task poller
+    // keeps owning the lifecycle via later session events.
     // POST-DELAY REVALIDATION: the task may have been cancelled or completed
     // during the delay — re-check the LIVE task object before dispatching, else
     // we would re-prompt a dead task / abort whatever now owns the session.
@@ -136,6 +145,14 @@ export async function tryFallbackRetry(args: {
         status: task.status,
       })
       return false
+    }
+    if (task.sessionId && (await deps.isSessionActive(client, task.sessionId))) {
+      deps.log("[background-agent] EZ-PATCH: quota-only-fallback-bg — session re-activated by another retry owner during backoff, deferring to it", {
+        taskId: task.id,
+        source,
+        sessionID: task.sessionId,
+      })
+      return true
     }
     sameModelRetry = true
   }
@@ -227,7 +244,16 @@ export async function tryFallbackRetry(args: {
   const previousSessionID = task.sessionId
   const previousModel = task.model
 
-  const transformedModelId = deps.transformModelForProvider(providerID, nextFallback.model)
+  // EZ-PATCH: quota-only-fallback-bg — the same-model branch must re-dispatch
+  // the EXACT model that failed (plan binding: providerID/modelID/variant come
+  // straight from task.model). transformModelForProvider is provider aliasing
+  // (e.g. google "gemini-3-flash" → "gemini-3-flash-preview"); applying it to a
+  // same-model retry would dispatch a different concrete model than the failed
+  // attempt. The chain-advancement path keeps the transform (chain entries are
+  // provider-agnostic aliases that need it).
+  const transformedModelId = sameModelRetry
+    ? nextFallback.model
+    : deps.transformModelForProvider(providerID, nextFallback.model)
   const nextModel = {
     providerID,
     modelID: transformedModelId,
