@@ -2201,12 +2201,23 @@ export class BackgroundManager {
     if (sessionId) {
       const sessionStillAlive = await this.verifySessionExists(sessionId)
       if (sessionStillAlive && !isTerminalSessionError(errorInfo)) {
-        this.logger("[background-agent] session.error received but session still alive, treating as transient:", {
-          taskId: task.id,
-          sessionId,
-          errorMessage: errorMsg?.slice(0, 200),
-        })
-        return
+        // F3-fix round-5 (R1): the transient exit is only for failures whose
+        // retry flow did NOT commit a retry attempt (ownedAttemptID unset, or
+        // still the pre-retry attempt this handler took over). When the flow
+        // DID commit an attempt and its dispatch failed (plain-false return),
+        // exiting here would orphan that attempt: no finalize, no parent
+        // notification — the task hangs. Fall through to the ownership-gated
+        // failure cleanup below (it skips if the attempt was replaced).
+        const retryCommittedAttempt = errorFallback.ownedAttemptID !== undefined
+          && errorFallback.ownedAttemptID !== failureHandlingAttemptID
+        if (!retryCommittedAttempt) {
+          this.logger("[background-agent] session.error received but session still alive, treating as transient:", {
+            taskId: task.id,
+            sessionId,
+            errorMessage: errorMsg?.slice(0, 200),
+          })
+          return
+        }
       }
       if (sessionStillAlive && isTerminalSessionError(errorInfo)) {
         this.logger("[background-agent] Finalizing task after terminal session.error (session shell alive but will never produce output):", {

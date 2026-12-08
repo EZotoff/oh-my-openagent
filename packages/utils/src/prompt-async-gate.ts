@@ -262,6 +262,10 @@ export async function dispatchInternalPrompt<TInput = PromptAsyncInput>(
       queueRetryMs,
       checkStatus: args.checkStatus !== false,
       checkToolState: args.checkToolState !== false,
+      // F3-fix round-5 (R2): carry the caller's ownership recheck into the
+      // queued entry so the drain-time send is rechecked (the defer/direct
+      // routes already forward it). Unset = entry unchanged.
+      ...(args.ownershipRecheck ? { ownershipRecheck: args.ownershipRecheck } : {}),
       dispatch: async (_dispatchInput: unknown) => dispatchWithPathCompatibility(dispatch, input),
     })
   }

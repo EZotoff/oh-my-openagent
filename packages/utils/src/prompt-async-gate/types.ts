@@ -110,5 +110,10 @@ export type QueuedInternalPrompt = {
   readonly queueRetryMs: number
   readonly checkStatus: boolean
   readonly checkToolState: boolean
+  // F3-fix round-5 (R2): optional caller-supplied ownership recheck copied
+  // from the dispatch args; the queue drain forwards it to the gate so the
+  // queued send is rechecked immediately before it fires. Unset (quota
+  // path) = drain behavior unchanged.
+  readonly ownershipRecheck?: (sessionID: string) => boolean
   readonly dispatch: (input: unknown) => Promise<unknown>
 }

@@ -152,6 +152,12 @@ async function drainPromptQueue(sessionID: string, awaitedEntry?: QueuedInternal
         dispatchTimeoutMs: entry.dispatchTimeoutMs,
         checkStatus: entry.checkStatus,
         checkToolState: entry.checkToolState,
+        // F3-fix round-5 (R2): forward the entry's ownership recheck to the
+        // gate — it fires immediately before the queued send; a false
+        // result yields "ownership-lost", which this drain already
+        // handles as a consumed (removed) entry, same as the other
+        // non-active/reserved outcomes. Unset = drain unchanged.
+        ...(entry.ownershipRecheck ? { ownershipRecheck: entry.ownershipRecheck } : {}),
         dispatch: entry.dispatch,
       })
       if (promptQueueInFlight.get(sessionID)?.id === entry.id) {
